@@ -80,6 +80,12 @@ type Guard struct {
 	// Port is the one the guests may reach on their gateway: the egress filter's.
 	Port int
 
+	// Lock, when set, is taken around every change and check (Install, Release, Ensure, the
+	// sweep) and released after it: the one cross-process lock for a chain that `sbx create` and
+	// `sbx serve` both write. nil is no lock, which is right for a microVM bridge (one process
+	// owns it) and for a test. A lock that cannot be taken stops the change.
+	Lock func(ctx context.Context) (unlock func(), err error)
+
 	mu sync.Mutex
 }
 
@@ -338,10 +344,24 @@ func (g *Guard) IPv6Off(a Bridge) (bool, error) {
 // On any failure it removes what it made, so the host is left either guarded or exactly as it
 // was - never with half a guard.
 func (g *Guard) Install(ctx context.Context, a Bridge) error {
+	return g.locked(ctx, func() error { return g.install(ctx, a) })
+}
+
+// locked runs fn holding the in-process mutex and, when set, the cross-process Lock.
+func (g *Guard) locked(ctx context.Context, fn func() error) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
-	return g.install(ctx, a)
+	if g.Lock != nil {
+		unlock, err := g.Lock(ctx)
+		if err != nil {
+			return fmt.Errorf("taking the egress guard lock: %w", err)
+		}
+
+		defer unlock()
+	}
+
+	return fn()
 }
 
 func (g *Guard) install(ctx context.Context, a Bridge) error {
@@ -414,10 +434,7 @@ func (g *Guard) install(ctx context.Context, a Bridge) error {
 // Release removes the bridge's rules and chains from every table. Idempotent: a bridge that
 // never had them, or whose rules were already removed, is success.
 func (g *Guard) Release(ctx context.Context, a Bridge) error {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-
-	return g.release(ctx, a)
+	return g.locked(ctx, func() error { return g.release(ctx, a) })
 }
 
 func (g *Guard) release(ctx context.Context, a Bridge) error {
@@ -446,6 +463,20 @@ func (g *Guard) release(ctx context.Context, a Bridge) error {
 			continue // no chain: nothing to remove
 		}
 
+		// The chain is named by the gateway and the hooks above by the interface, so a sandbox
+		// recreated on the same /24 under a new bridge has hooks of its own to this very chain.
+		// Flushing it would leave those hooks jumping to an empty chain, which RETURNs everything:
+		// the host open to a live bridge. Only a chain nothing jumps to is flushed.
+		used, err := g.referenced(ctx, s.table, chain)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+
+		if used {
+			continue
+		}
+
 		if err := g.ipt(ctx, s.table, "-F", chain); err != nil {
 			errs = append(errs, err)
 			continue
@@ -457,6 +488,36 @@ func (g *Guard) release(ctx context.Context, a Bridge) error {
 	}
 
 	return errors.Join(errs...)
+}
+
+// referenced reports whether any rule of the table, other than the chain's own, jumps to chain.
+// It reads `iptables -S` of the whole table, not of one built-in chain: a hook another tool moved
+// to a chain of its own is still a reference. A listing that cannot be read is an error, never "no".
+func (g *Guard) referenced(ctx context.Context, table, chain string) (bool, error) {
+	args := []string{"-S"}
+	if table != "" {
+		args = []string{"-t", table, "-S"}
+	}
+
+	out, err := g.Run(ctx, args...)
+	if err != nil {
+		return false, fmt.Errorf("looking for rules that jump to %s: %w", chain, err)
+	}
+
+	for _, line := range strings.Split(out, "\n") {
+		f := strings.Fields(line)
+		if len(f) < 2 || f[0] != "-A" || f[1] == chain {
+			continue
+		}
+
+		for i := 0; i+1 < len(f); i++ {
+			if (f[i] == "-j" || f[i] == "-g") && f[i+1] == chain {
+				return true, nil
+			}
+		}
+	}
+
+	return false, nil
 }
 
 // Available is nil where Install can run: iptables is on PATH.
@@ -521,9 +582,15 @@ func (g *Guard) holds(ctx context.Context, s share, chain string) bool {
 // set back to 0, is read and - if it is not 1 - written and read back. Either half that cannot be
 // put back is an error, which the caller refuses the VM on.
 func (g *Guard) Ensure(ctx context.Context, a Bridge) (repaired bool, err error) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
+	err = g.locked(ctx, func() error {
+		repaired, err = g.ensure(ctx, a)
+		return err
+	})
 
+	return repaired, err
+}
+
+func (g *Guard) ensure(ctx context.Context, a Bridge) (repaired bool, err error) {
 	tables, err := g.tablesWhole(ctx, a)
 	if err != nil {
 		return false, err

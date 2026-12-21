@@ -25,7 +25,9 @@ const guardInstallTimeout = 20 * time.Second
 // Only where the daemon will host the filter on this machine (the caller checks the gateway is
 // bindable, which on a VM-backed docker it is not) and the operator has not taken the host
 // firewall (SBX_FC_FIREWALL=unmanaged). A failure is a warning, not a refusal, the way the
-// firecracker path words it: refusing here would stop no packet, and the daemon retries.
+// firecracker path words it: refusing here would stop no packet, and the daemon retries. It is
+// not a refusal for a second reason: a non-root user of the docker group cannot write iptables,
+// and would be locked out of every filtered sandbox.
 func guardEgressBridge(gw string) {
 	if runtime.GOOS != "linux" {
 		return
@@ -35,7 +37,10 @@ func guardEgressBridge(gw string) {
 		return
 	}
 
-	installEgressBridgeGuard(fc.NewGuard(EgressProxyPort), gw, func(msg string) {
+	g := fc.NewGuard(EgressProxyPort)
+	g.Lock = fc.HostLock // the daemon writes the same chains from another process
+
+	installEgressBridgeGuard(g, gw, func(msg string) {
 		fmt.Fprintln(os.Stderr, "  warning: "+msg)
 	})
 }
@@ -60,8 +65,9 @@ func installEgressBridgeGuard(g *fc.Guard, gw string, warn func(string)) {
 			return
 		}
 
-		warn(fmt.Sprintf("egress guard on %s: %v; the host is open to this sandbox's guests until "+
-			"`sbx serve` installs it (check `iptables -S %s`)", b.Iface, err, b.Chain()))
+		warn(fmt.Sprintf("egress guard on %s: %v; the host stays open to this sandbox's guests until a "+
+			"root `sbx serve` installs the guard. A caller that must not run untrusted work on an open host "+
+			"should check `iptables -S %s` and `iptables -t mangle -S %s` for the chain first", b.Iface, err, b.Chain(), b.Chain()))
 
 		return
 	}

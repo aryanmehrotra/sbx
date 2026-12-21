@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/netip"
 	"os"
 	"time"
@@ -42,6 +43,8 @@ func (d *daemon) guardForEgress() *fc.Guard {
 		}
 
 		d.egressGuard = fc.NewGuard(port)
+		// `sbx create` installs the same chains from its own process.
+		d.egressGuard.Lock = fc.HostLock
 	})
 
 	return d.egressGuard
@@ -54,21 +57,62 @@ func (d *daemon) guardForEgress() *fc.Guard {
 // filter is reconciled, and refusing here would stop no packet. The caller that needs the
 // guard (ZopDay's agent runner) checks for the chain before it starts work.
 func (d *daemon) installEgressGuard(sandbox, gw string) (fc.Bridge, bool) {
+	b, ok, warn := d.tryInstallEgressGuard(sandbox, gw)
+	if warn != "" {
+		// A guard that cannot be installed is retried every egressGuardCheckEvery, and a failure
+		// that never goes away would otherwise log the same line twice a minute for as long as the
+		// sandbox lives. The line is logged when the failure first appears or changes.
+		if d.guardWarnChanged(gw, warn) {
+			logs.Default.Warn(sandbox, "", "%s", warn)
+		}
+	} else if ok {
+		d.guardWarnChanged(gw, "")
+	}
+
+	return b, ok
+}
+
+// guardWarnChanged records msg as gw's latest install failure and reports whether it differs from
+// the one before it. "" is a success: it clears the record, so a later failure is logged again.
+func (d *daemon) guardWarnChanged(gw, msg string) bool {
+	d.guardWarnMu.Lock()
+	defer d.guardWarnMu.Unlock()
+
+	if msg == "" {
+		delete(d.guardWarned, gw)
+		return false
+	}
+
+	if d.guardWarned[gw] == msg {
+		return false
+	}
+
+	if d.guardWarned == nil {
+		d.guardWarned = map[string]string{}
+	}
+
+	d.guardWarned[gw] = msg
+
+	return true
+}
+
+// tryInstallEgressGuard is installEgressGuard's body: it returns the warning to log instead of
+// logging it.
+func (d *daemon) tryInstallEgressGuard(sandbox, gw string) (fc.Bridge, bool, string) {
 	// A loopback gateway is no bridge: a filter bound there (a test's) has no guests to close the
 	// host to, and guarding lo would cut the host off from itself.
 	if a, err := netip.ParseAddr(gw); err == nil && a.IsLoopback() {
-		return nil, false
+		return nil, false, ""
 	}
 
 	g := d.guardForEgress()
 	if g == nil {
-		return nil, false
+		return nil, false, ""
 	}
 
 	b, err := g.EgressBridgeFor(gw, provider.EgressBlock)
 	if err != nil {
-		logs.Default.Warn(sandbox, "", "egress guard: %v; the host is open to this sandbox's guests", err)
-		return nil, false
+		return nil, false, fmt.Sprintf("egress guard: %v; the host is open to this sandbox's guests", err)
 	}
 
 	iface := b.Iface
@@ -78,18 +122,14 @@ func (d *daemon) installEgressGuard(sandbox, gw string) (fc.Bridge, bool) {
 
 	if err := g.Install(ctx, b); err != nil {
 		if errors.Is(err, fc.ErrNoFirewall) {
-			logs.Default.Warn(sandbox, "", "egress guard: iptables is not on PATH, so this host's own "+
+			return nil, false, fmt.Sprintf("egress guard: iptables is not on PATH, so this host's own "+
 				"addresses stay reachable from the sandbox. Install iptables, or close INPUT from %s yourself "+
 				"and set SBX_FC_FIREWALL=unmanaged", iface)
-
-			return nil, false
 		}
 
-		logs.Default.Warn(sandbox, "", "egress guard on %s: %v. Check `iptables -S %s` and "+
+		return nil, false, fmt.Sprintf("egress guard on %s: %v. Check `iptables -S %s` and "+
 			"`iptables -t mangle -S %s`; the host is open to this sandbox's guests until it is installed",
 			iface, err, b.Chain(), b.Chain())
-
-		return nil, false
 	}
 
 	logs.Default.Info(sandbox, "", "egress guard on %s: host closed except %s:%d", iface, gw, g.Port)
@@ -104,7 +144,7 @@ func (d *daemon) installEgressGuard(sandbox, gw string) (fc.Bridge, bool) {
 			"Set net.ipv6.conf.%s.disable_ipv6=1 or bind that service to IPv4", iface, iface)
 	}
 
-	return b, true
+	return b, true, ""
 }
 
 // guardAction is what one reconcile does about a hosted docker filter's host guard.
@@ -144,13 +184,18 @@ func (d *daemon) ensureEgressGuard(sandbox string, b fc.Bridge) fc.Bridge {
 	}
 
 	if iface, err := g.Resolve(b.Gateway()); err == nil && iface != b.Bridge() {
-		d.releaseEgressGuard(sandbox, b)
-
-		if nb, ok := d.installEgressGuard(sandbox, b.Gateway()); ok {
-			return nb
+		// The new interface is hooked BEFORE the old one is released, so there is never a moment
+		// with no hook on the live bridge. The chain is shared (it is named by the gateway), and
+		// Release leaves a chain another bridge's hook still jumps to. If the install fails the old
+		// bridge stays recorded and the next check tries again.
+		nb, ok := d.installEgressGuard(sandbox, b.Gateway())
+		if !ok {
+			return b
 		}
 
-		return b
+		d.releaseEgressGuard(sandbox, b)
+
+		return nb
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), egressGuardTimeout)
@@ -172,7 +217,7 @@ func (d *daemon) ensureEgressGuard(sandbox string, b fc.Bridge) fc.Bridge {
 // network removed while the daemon was down, or a daemon killed before it released, leaves its
 // chain and its hooks behind, and nothing else would ever name them again. A chain is an orphan
 // when no interface on this host holds the gateway its name decodes to, so a live bridge's is
-// never touched.
+// never touched, and so is one outside sbx's own egress block.
 func (d *daemon) sweepOrphanEgressGuards() {
 	g := d.guardForEgress()
 	if g == nil {
@@ -182,26 +227,17 @@ func (d *daemon) sweepOrphanEgressGuards() {
 	ctx, cancel := context.WithTimeout(context.Background(), egressGuardTimeout)
 	defer cancel()
 
-	chains, err := g.EgressChains(ctx)
-	if err != nil {
-		if !errors.Is(err, fc.ErrNoFirewall) {
-			logs.Default.Warn("", "", "egress guard sweep: could not list iptables chains: %v", err)
-		}
+	removed, err := g.SweepEgress(ctx, provider.EgressBlock, func(gw string) bool {
+		_, rerr := g.Resolve(gw)
+		return rerr != nil
+	})
 
-		return
+	for _, gw := range removed {
+		logs.Default.Info("", "", "egress guard: removed the chain of gone bridge %s", gw)
 	}
 
-	for _, c := range chains {
-		if _, err := g.Resolve(c.GW); err == nil {
-			continue
-		}
-
-		if err := g.Release(ctx, fc.EgressBridge{Iface: c.Iface, GW: c.GW}); err != nil {
-			logs.Default.Warn("", "", "egress guard sweep: could not remove the chain of gone bridge %s: %v", c.GW, err)
-			continue
-		}
-
-		logs.Default.Info("", "", "egress guard: removed the chain of gone bridge %s", c.GW)
+	if err != nil && !errors.Is(err, fc.ErrNoFirewall) {
+		logs.Default.Warn("", "", "egress guard sweep: %v", err)
 	}
 }
 

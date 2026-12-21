@@ -1089,8 +1089,17 @@ docker provider installs `fc.Guard` on the bridge (`fc.EgressBridge`) when it ma
 container is on it, and the daemon installs, retries and re-checks it, keeping FORWARD so an inbound
 published port still works. The chain is named by all four octets of the gateway, takes the bridge's
 own /24 through mangle (br_netfilter shows bridged frames to PREROUTING), and a daemon sweeps the
-chains of bridges that are gone. It warns rather than refuses when the guard cannot be installed,
-because the sandbox is already running by the time its filter is reconciled. It is IPv4 only. A container filter is unchanged:
+chains of bridges that are gone, only those inside sbx's own block. A chain is named by the gateway
+and its hooks by the interface, so releasing a bridge never flushes a chain another bridge still
+jumps to (a sandbox recreated on the same /24 under a new bridge), and the daemon hooks the new
+interface before it releases the old one. `sbx create` and `sbx serve` take one file lock
+(`/run/sbx/egress-guard.lock`) around every change. Both paths warn rather than refuse when the
+guard cannot be installed. The daemon's sandbox is already running by the time its filter is
+reconciled, so refusing stops no packet. The provider's create could refuse, but a non-root user of
+the docker group cannot write iptables and would be locked out of every filtered sandbox; its
+warning says the host stays open until a root `sbx serve` installs the guard, and a caller such as
+ZopDay checks the chain itself. The daemon logs a failing install once, and again when the error
+changes, and retries on the same clock. It is IPv4 only. A container filter is unchanged:
 its refusal list is `egress.Doors`, and its host is a VM the operator owns.
 
 ---

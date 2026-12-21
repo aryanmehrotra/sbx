@@ -62,6 +62,13 @@ func TestInstallEgressBridgeGuardWarnsWhenIptablesFails(t *testing.T) {
 	if len(warned) != 1 || !strings.Contains(warned[0], "SBX-EG198-18-9-1") {
 		t.Fatalf("warnings = %q, want one naming the chain", warned)
 	}
+
+	// The create goes on, so the warning says what that means and how a caller checks.
+	for _, want := range []string{"stays open", "root `sbx serve`", "iptables -S SBX-EG198-18-9-1", "iptables -t mangle -S SBX-EG198-18-9-1"} {
+		if !strings.Contains(warned[0], want) {
+			t.Errorf("warning lacks %q: %s", want, warned[0])
+		}
+	}
 }
 
 // fc repeats the subnet size of provider.egressSubnetBits: the peers rule is the bridge's own /24.

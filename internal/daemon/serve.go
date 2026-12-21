@@ -149,6 +149,10 @@ type daemon struct {
 	egressSweepOnce sync.Once
 	egressGuard     *fc.Guard
 
+	// guardWarned is the last install failure logged per gateway (guardWarnChanged).
+	guardWarnMu sync.Mutex
+	guardWarned map[string]string
+
 	// discovering serialises discover(). The ticker was its only caller until the OpenSandbox
 	// API began asking for a pass right after it creates a sandbox; two passes interleaving
 	// would each see the new unit as unknown and both bind its port.

@@ -102,9 +102,12 @@ A VMM (virtual machine monitor) is the host process that runs one VM; here it is
   IPv4 only: a guest brings up an `fe80::` address with no route, so while docker leaves IPv6 on the
   bridge, a host service bound to `[::]` answers there, and the daemon logs a warning. Set
   `net.ipv6.conf.<bridge>.disable_ipv6=1` or bind such a service to IPv4. Where iptables is
-  missing or a rule is refused, a warning is logged and the host stays open, so check `iptables -S`
-  before trusting it. `SBX_FC_FIREWALL=unmanaged` turns it off and makes the host yours to close. Where the filter is a
-  container, sbx writes no rule and INPUT is yours to close.
+  missing or a rule is refused, a warning is logged and the host stays open (to a sandbox created by a
+  non-root user, until a root `sbx serve` installs it), so check both `iptables -S` and
+  `iptables -t mangle -S` for the `SBX-EG` chain before trusting it. The mangle chain returns traffic
+  for the bridge's own /24 (the peer rule, so br_netfilter does not cut a sandbox's services off from
+  each other), except what is addressed to the gateway. `SBX_FC_FIREWALL=unmanaged` turns it off and
+  makes the host yours to close. Where the filter is a container, sbx writes no rule and INPUT is yours to close.
 - A filter the daemon hosts also refuses private ranges (RFC 1918, CGNAT, ULA), every subnet a host
   interface is on, and sbx's own `198.18.0.0/15`, docker's as well as a microVM's. An allowed name
   that resolves to such an address is refused at dial time. Only the operator opens a private range,

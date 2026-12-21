@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/aryanmehrotra/sbx/internal/fc"
+	"github.com/aryanmehrotra/sbx/internal/logs"
 )
 
 // A docker sandbox's hosted filter refuses what its microVM sibling refuses: an allowed name
@@ -102,7 +103,7 @@ func (i *ipt) run(_ context.Context, args ...string) (string, error) {
 	i.cmds = append(i.cmds, cmd)
 
 	if i.fail != "" && strings.HasPrefix(cmd, i.fail) {
-		return "", errors.New("iptables: failed")
+		return "", errors.New("iptables: failed: " + cmd)
 	}
 
 	// Nothing is installed yet: every -C (a hook, a chain's DROP) reports the rule missing.
@@ -204,5 +205,110 @@ func TestInstallEgressGuardRefusesAGatewayOutsideSbxsBlock(t *testing.T) {
 
 	if _, ok := d.installEgressGuard("sb", "198.18.4.1"); ok {
 		t.Error("no interface holds 198.18.4.1, yet a guard was reported")
+	}
+}
+
+// The new interface is hooked before the old one is released: released first, the live bridge has
+// no hook (or, if the chain were flushed, an empty chain) for as long as the install takes. And
+// the chain, which both interfaces share, is left whole because br-new still jumps to it.
+func TestEnsureHooksTheNewInterfaceBeforeReleasingTheOldOne(t *testing.T) {
+	const chain = "SBX-EG198-18-9-1"
+
+	i := &ipt{s: map[string]string{
+		"":       "-N " + chain + "\n-A INPUT -i br-new -j " + chain + "\n",
+		"mangle": "-N " + chain + "\n-A PREROUTING -i br-new -j " + chain + "\n",
+	}}
+	d := &daemon{egressGuard: testGuard(i, map[string]string{"198.18.9.1": "br-new"})}
+
+	d.ensureEgressGuard("sb", fc.EgressBridge{Iface: "br-old", GW: "198.18.9.1"})
+
+	hook := slices.Index(i.cmds, "-I INPUT 1 -i br-new -j "+chain)
+	unhook := slices.Index(i.cmds, "-D INPUT -i br-old -j "+chain)
+
+	if hook < 0 || unhook < 0 || hook > unhook {
+		t.Fatalf("new hook at %d, old release at %d; the new interface must be hooked first:\n%s",
+			hook, unhook, strings.Join(i.cmds, "\n"))
+	}
+
+	for _, c := range i.cmds[unhook:] {
+		if strings.Contains(c, "-F "+chain) || strings.Contains(c, "-X "+chain) {
+			t.Errorf("releasing br-old touched the chain br-new uses: %q", c)
+		}
+	}
+}
+
+// A failed install on the new interface keeps the old bridge recorded and releases nothing, so the
+// next check retries.
+func TestEnsureKeepsTheOldBridgeWhenTheNewOneCannotBeHooked(t *testing.T) {
+	i := &ipt{fail: "-I INPUT"}
+	d := &daemon{egressGuard: testGuard(i, map[string]string{"198.18.9.1": "br-new"})}
+
+	got := d.ensureEgressGuard("sb", fc.EgressBridge{Iface: "br-old", GW: "198.18.9.1"})
+	if got.Bridge() != "br-old" {
+		t.Fatalf("guarded bridge = %q, want br-old kept", got.Bridge())
+	}
+
+	for _, c := range i.cmds {
+		if strings.HasPrefix(c, "-D INPUT -i br-old") {
+			t.Errorf("the old bridge was released although the new one is not guarded: %q", c)
+		}
+	}
+}
+
+// SBX-EG10-0-0-1 decodes to a gateway no interface holds, but sbx never made a bridge there.
+func TestTheStartupSweepIgnoresChainsOutsideSbxsBlock(t *testing.T) {
+	i := &ipt{s: map[string]string{
+		"": "-N SBX-EG10-0-0-1\n-A INPUT -i br-x -j SBX-EG10-0-0-1\n",
+	}}
+	d := &daemon{egressGuard: testGuard(i, nil)}
+
+	d.sweepOrphanEgressGuards()
+
+	for _, c := range i.cmds {
+		if strings.Contains(c, "SBX-EG10-0-0-1") {
+			t.Errorf("a chain outside sbx's block was touched: %q", c)
+		}
+	}
+}
+
+// An install that fails the same way every 30 s is logged once; a different failure is logged
+// again, and so is the same one after a success.
+func TestAPermanentlyFailingGuardInstallWarnsOncePerGateway(t *testing.T) {
+	var buf strings.Builder
+
+	prev := logs.Default.SetOutput(&buf)
+	defer logs.Default.SetOutput(prev)
+
+	i := &ipt{fail: "-I INPUT"}
+	d := &daemon{egressGuard: testGuard(i, map[string]string{"198.18.9.1": "br-a", "198.18.10.1": "br-b"})}
+
+	for range 3 {
+		d.installEgressGuard("sb", "198.18.9.1")
+	}
+
+	if n := strings.Count(buf.String(), "egress guard on br-a: iptables"); n != 1 {
+		t.Fatalf("the same failure was logged %d times, want 1:\n%s", n, buf.String())
+	}
+
+	d.installEgressGuard("sb2", "198.18.10.1")
+
+	if n := strings.Count(buf.String(), "egress guard on br-b: iptables"); n != 1 {
+		t.Fatalf("another gateway's failure was logged %d times, want 1:\n%s", n, buf.String())
+	}
+
+	i.fail = "-t mangle -I"
+	d.installEgressGuard("sb", "198.18.9.1")
+
+	if n := strings.Count(buf.String(), "egress guard on br-a: iptables"); n != 2 {
+		t.Fatalf("a changed failure was logged %d times in all, want 2:\n%s", n, buf.String())
+	}
+
+	i.fail = ""
+	d.installEgressGuard("sb", "198.18.9.1") // succeeds: the record is cleared
+	i.fail = "-I INPUT"
+	d.installEgressGuard("sb", "198.18.9.1")
+
+	if n := strings.Count(buf.String(), "egress guard on br-a: iptables"); n != 3 {
+		t.Fatalf("a failure after a success was logged %d times in all, want 3:\n%s", n, buf.String())
 	}
 }

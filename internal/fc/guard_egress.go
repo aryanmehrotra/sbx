@@ -2,6 +2,7 @@ package fc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 	"os"
@@ -138,6 +139,10 @@ func (g *Guard) EgressChains(ctx context.Context) ([]OrphanChain, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
+	return g.egressChains(ctx)
+}
+
+func (g *Guard) egressChains(ctx context.Context) ([]OrphanChain, error) {
 	var all []string
 
 	for _, table := range []string{"", "mangle"} {
@@ -178,4 +183,39 @@ func (g *Guard) EgressChains(ctx context.Context) ([]OrphanChain, error) {
 	}
 
 	return out, nil
+}
+
+// SweepEgress removes the chains of docker egress bridges that are gone, and returns the gateways
+// it cleared. gone reports whether no interface holds a gateway. Only a chain whose gateway is
+// inside block (sbx's own egress block) is looked at: a name that merely decodes, SBX-EG10-0-0-1,
+// is not a bridge sbx made. The whole sweep - the listing and every release - holds the
+// cross-process lock once, so a create installing a guard cannot slip between them.
+func (g *Guard) SweepEgress(ctx context.Context, block netip.Prefix, gone func(gw string) bool) ([]string, error) {
+	var removed []string
+
+	err := g.locked(ctx, func() error {
+		chains, err := g.egressChains(ctx)
+		if err != nil {
+			return err
+		}
+
+		var errs []error
+
+		for _, c := range chains {
+			if a, perr := netip.ParseAddr(c.GW); perr != nil || !block.Contains(a) || !gone(c.GW) {
+				continue
+			}
+
+			if err := g.release(ctx, EgressBridge{Iface: c.Iface, GW: c.GW}); err != nil {
+				errs = append(errs, fmt.Errorf("gone bridge %s: %w", c.GW, err))
+				continue
+			}
+
+			removed = append(removed, c.GW)
+		}
+
+		return errors.Join(errs...)
+	})
+
+	return removed, err
 }
