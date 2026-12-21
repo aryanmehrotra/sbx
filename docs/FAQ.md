@@ -292,9 +292,10 @@ not decrypt TLS ([ARCHITECTURE](ARCHITECTURE.md#egress-filter)).
 ### How do I stop a sandbox reaching my LAN or cloud metadata?
 
 Cloud metadata at `169.254.0.0/16` and loopback are refused unless a rule names them. A microVM's
-filter also refuses private ranges, the host and other sandboxes. Only `--vm-egress-allow` opens
-private ranges ([SECURITY.md](../SECURITY.md#microvms---provider-firecracker)). On docker, use a
-default-deny policy or `sbx egress <sandbox> --deny 10.0.0.0/8`.
+filter, and a docker filter the daemon hosts on Linux, also refuse private ranges, the host and other
+sandboxes. Only `--vm-egress-allow` opens private ranges
+([SECURITY.md](../SECURITY.md#microvms---provider-firecracker)). Where the filter is a container, use
+a default-deny policy or `sbx egress <sandbox> --deny 10.0.0.0/8`.
 
 ### Can a sandbox have a fixed outbound IP or join Tailscale?
 

@@ -364,6 +364,10 @@ func (d *dockerProvider) filterIP(sandbox string) (string, error) {
 //
 // 512 /24s against a 128-sandbox ceiling (maxSlots), so there is room for the name hash to miss;
 // a /24 another network already holds steps to the next (ensureEgressNetwork).
+// EgressBlock is egressSubnetBlock parsed: the plan a hosted filter refuses besides private
+// ranges, so a guest cannot reach another sandbox's gateway through its own filter.
+var EgressBlock = netip.MustParsePrefix(egressSubnetBlock)
+
 const (
 	egressSubnetBlock = "198.18.0.0/15"
 	egressSubnetBits  = 24

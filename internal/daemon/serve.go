@@ -143,6 +143,11 @@ type daemon struct {
 	// test can host one without contending for the real port.
 	egressPort int
 
+	// egressGuard closes the host to the guests of the docker bridges whose filters this daemon
+	// hosts (guardForEgress); built once, nil when the operator manages the firewall.
+	egressGuardOnce sync.Once
+	egressGuard     *fc.Guard
+
 	// discovering serialises discover(). The ticker was its only caller until the OpenSandbox
 	// API began asking for a pass right after it creates a sandbox; two passes interleaving
 	// would each see the new unit as unknown and both bind its port.
@@ -172,7 +177,7 @@ type daemon struct {
 	// typed, never defaulted - see osb/key.go for why loopback is not enough on its own.
 	osbNoKey bool
 
-	// vmWiden is --vm-egress-allow: private ranges a microVM's filter may reach anyway.
+	// vmWiden is --vm-egress-allow: private ranges a hosted filter (microVM or docker) may reach anyway.
 	vmWiden []netip.Prefix
 
 	// servesOSB is set when this daemon serves --osb-addr. An unscoped daemon without it leaves
@@ -226,7 +231,7 @@ func Serve(args []string) error {
 	// What a microVM's egress filter may carry a guest to that it otherwise refuses as private
 	// (RFC 1918, CGNAT, ULA, a host interface's subnet). The operator's, never a sandbox's: a
 	// sandbox's policy cannot open any of it. Never the host itself, its loopback or a guest.
-	vmEgressAllow := fs.String("vm-egress-allow", envOr("SBX_VM_EGRESS_ALLOW", ""), "comma-separated CIDRs a microVM's egress filter may reach although they are private or on a host subnet (e.g. 10.20.0.0/16 for a registry on the VPC); none unless set")
+	vmEgressAllow := fs.String("vm-egress-allow", envOr("SBX_VM_EGRESS_ALLOW", ""), "comma-separated CIDRs an egress filter this daemon hosts (microVM, or docker on Linux) may reach although they are private or on a host subnet (e.g. 10.20.0.0/16 for a registry on the VPC); none unless set")
 
 	osbNoJailer := fs.Bool("osb-insecure-no-jailer", false, "serve --osb-addr on --provider firecracker with SBX_FC_JAILER=off: every sandbox's VMM then runs as unconfined root, so a guest that escapes into it has this host")
 	fcFirewall := fs.String("fc-firewall", envOr(fc.FirewallEnv, string(fc.FirewallManaged)), "managed: sbx closes this host to microVM guests and refuses a VM it cannot guard; unmanaged: this host's own firewall does, and sbx writes no rule (the operator's responsibility, SECURITY.md)")

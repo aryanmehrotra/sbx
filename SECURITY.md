@@ -91,10 +91,18 @@ A VMM (virtual machine monitor) is the host process that runs one VM; here it is
   bound to `0.0.0.0` answers there. A hosted filter refuses the host's loopback, link-local and
   multicast whatever the policy says, and a host interface's own address is not in that set.
   sbx's own ports bind to `127.0.0.1`, so the OpenSandbox API and the daemon do not answer on the
-  gateway. On docker sbx writes no firewall rule, so the host's INPUT chain is the only thing that
-  decides this and it is yours to close: bind sensitive services to a real interface rather than
-  `0.0.0.0`, or add an INPUT rule for the sandbox's bridge. On firecracker sbx closes it per bridge
-  itself, with the host guard below.
+  gateway. Where `sbx serve` hosts a docker sandbox's filter itself (native docker on Linux), it
+  closes the host to that bridge with the same guard as a microVM's, minus the FORWARD drops that
+  would cut an inbound published port: chains `SBX-EG<octets>` in INPUT and in mangle PREROUTING
+  (before docker's DNAT) let a guest reach only the filter port and replies. It is re-checked every
+  30 s and removed with the filter. Where iptables is missing or a rule is refused, the daemon logs
+  a warning and the host stays open, so check `iptables -S` before trusting it.
+  `SBX_FC_FIREWALL=unmanaged` turns it off and makes the host yours to close. Where the filter is a
+  container, sbx writes no rule and INPUT is yours to close.
+- A filter the daemon hosts also refuses private ranges (RFC 1918, CGNAT, ULA), every subnet a host
+  interface is on, and sbx's own `198.18.0.0/15`, docker's as well as a microVM's. An allowed name
+  that resolves to such an address is refused at dial time. Only the operator opens a private range,
+  with `sbx serve --vm-egress-allow <CIDR,...>`.
 - The filter's control port (`sbx-egress:20998`) is reachable from the workload, so every path
   on it, the activity reading included, needs the per-filter token the daemon holds.
 - A spec is executable: it names images, commands (`health`, `init`) and host files to mount.

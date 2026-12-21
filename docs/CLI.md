@@ -129,7 +129,7 @@ The daemon. It owns the ports `sbx env` prints, wakes a sandbox on connect and s
 | `--osb-pool IMAGE[=N]` | `$SBX_OSB_POOL`, else none | Keep N (default 8) warm sandboxes of this image. Repeatable |
 | `--osb-pool-freeze` | off | Freeze pool members while they wait; on firecracker, keep them paused in RAM |
 | `--osb-insecure-no-jailer` | off | Allow `--osb-addr` on firecracker with `SBX_FC_JAILER=off` |
-| `--vm-egress-allow CIDRS` | `$SBX_VM_EGRESS_ALLOW`, else none | Private ranges a microVM's egress filter may still reach |
+| `--vm-egress-allow CIDRS` | `$SBX_VM_EGRESS_ALLOW`, else none | Private ranges an egress filter the daemon hosts (microVM, or docker on Linux) may still reach |
 | `--fc-firewall MODE` | `$SBX_FC_FIREWALL`, else `managed` | `managed`: sbx closes the host to guests. `unmanaged`: your firewall does |
 
 `--connect-addr` and `--front` need `SBX_CONNECT_TOKEN`. Read [SECURITY.md](../SECURITY.md)

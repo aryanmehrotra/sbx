@@ -431,6 +431,21 @@ them ([SECURITY.md](../SECURITY.md#containers)).
 **Fix:** run what the sandbox needs as a service in the sandbox instead, and reach it by its
 service name.
 
+### 403 "resolves to ... which no policy opens" for a private address on native docker
+
+**Symptom:** after an upgrade, a filtered docker sandbox on Linux gets 403 for a host on your LAN
+or VPC (`10.x`, `172.16-31.x`, `192.168.x`, `100.64.x`) that its policy allows.
+
+**Cause:** a filter `sbx serve` hosts refuses private ranges and the host's subnets, as a
+microVM's does, whatever the policy says
+([SECURITY.md](../SECURITY.md#containers)).
+
+**Fix:** open the range for every hosted filter on that daemon:
+
+```sh
+sbx serve --vm-egress-allow 10.20.0.0/16
+```
+
 ### Under `--isolation gvisor`, `bad address 'sbx-egress:20999'`
 
 **Symptom:** every request from a filtered service fails with `bad address 'sbx-egress:20999'`.

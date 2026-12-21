@@ -1076,6 +1076,20 @@ refusal cheap: a caller who means off says so. The conformance cost is bounded a
 rather than assumed - upstream's Go SDK declares `Enabled bool` with no `omitempty`, so it cannot
 send `{}` at all, and both upstream tests that send a `credentialProxy` send `{"enabled": true}`.
 
+
+**A docker filter the daemon hosts refuses private ranges, and the daemon closes the host to its
+bridge** (2026-12-21). The entry above kept docker's filters on loopback and link-local only, because
+"a container on docker's bridge reaches those ranges through docker's own routing anyway". That holds
+for docker's default bridge, not for a no-NAT egress bridge, which routes nowhere. Measured on a
+t3.small (Ubuntu 22.04, docker 29, sbx v0.18.0, gVisor 20261221.0): a deny-policy sandbox reached
+the VM's private address on two ports and a listener on `172.17.0.1:4318` by dialling them
+directly, and reached the VM's private address through its filter by an allowed `*.sslip.io` name.
+Now the hosted docker filter uses `egress.VMRefuse` with `198.18.0.0/15` as its plan, and the
+daemon installs `fc.Guard` on the bridge (`fc.EgressBridge`), keeping FORWARD so an inbound published
+port still works. It warns rather than refuses when the guard cannot be installed, because the
+sandbox is already running by the time its filter is reconciled. A container filter is unchanged:
+its refusal list is `egress.Doors`, and its host is a VM the operator owns.
+
 ---
 
 ## OpenSandbox API

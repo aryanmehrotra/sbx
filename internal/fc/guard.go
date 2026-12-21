@@ -101,9 +101,78 @@ func NewGuard(port int) *Guard {
 	}
 }
 
+// Bridge is what a Guard closes: an interface the host is on, the gateway address its one door
+// is bound to, the chain name the guard writes under, and whether the bridge may carry routed
+// traffic at all.
+type Bridge interface {
+	Bridge() string
+	Gateway() string
+	Chain() string
+
+	// Unrouted is true for a bridge nothing is ever forwarded from or to (a microVM's), which
+	// also gets the FORWARD drops. A docker egress bridge is false: docker publishes ports into
+	// it, and an inbound published port is FORWARD traffic the drops would cut.
+	Unrouted() bool
+}
+
 // Chain is the per-bridge chain's name. The same name in each table the guard writes to: tables
 // have separate namespaces, and one name makes `iptables-save | grep SBX-FC5` find all of it.
 func (a Addr) Chain() string { return "SBX-FC" + strconv.Itoa(a.Slot) }
+
+// Unrouted: a microVM bridge has no NAT and no route, and the host reaches its guests as OUTPUT.
+func (a Addr) Unrouted() bool { return true }
+
+// EgressBridge is a docker sandbox's no-NAT egress bridge whose filter this daemon hosts on the
+// bridge's gateway: Iface is the host interface that holds Gateway.
+//
+// It needs the same guard as a microVM's bridge, and for the same reason. Without masquerade
+// nothing routed leaves, but the host is on the bridge: measured 2026-12-21 on Ubuntu 22.04
+// (docker 29, sbx v0.18.0, gVisor), a sandbox with a deny policy reached the VM's own private
+// address on two ports and a collector on 172.17.0.1:4318, by dialling them directly. The mangle
+// chain drops what the guest starts before docker's DNAT, and INPUT drops what reaches the host.
+type EgressBridge struct {
+	Iface, GW string
+}
+
+func (b EgressBridge) Bridge() string  { return b.Iface }
+func (b EgressBridge) Gateway() string { return b.GW }
+func (b EgressBridge) Unrouted() bool  { return false }
+
+// Chain is SBX-EG<third octet>-<fourth octet> of the gateway: sbx gives each sandbox a /24 of its
+// own block (provider.EgressBlock), so the gateway names the bridge, and the name stays under
+// iptables' 28 characters whatever docker calls the interface.
+func (b EgressBridge) Chain() string {
+	parts := strings.Split(b.GW, ".")
+	if len(parts) != 4 {
+		return "SBX-EG-" + strings.ReplaceAll(b.GW, ":", "")
+	}
+
+	return "SBX-EG" + parts[1] + "-" + parts[2] + "-" + parts[3]
+}
+
+// IfaceFor is the host interface that holds gw, read from the host's interfaces. A gateway no
+// interface holds is an error: there is nothing to guard, and nothing to bind a filter to either.
+func IfaceFor(gw string) (string, error) {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return "", err
+	}
+
+	for _, i := range ifaces {
+		addrs, err := i.Addrs()
+		if err != nil {
+			continue
+		}
+
+		for _, a := range addrs {
+			if n, ok := a.(*net.IPNet); ok && n.IP.String() == gw {
+				return i.Name, nil
+			}
+		}
+	}
+
+	return "", fmt.Errorf("no interface on this host holds %s", gw)
+}
 
 // share is one table's part of the guard: a chain of the guard's own, and the rules at the top of
 // that table's built-in chains that send the bridge's traffic to it (or drop it outright).
@@ -114,10 +183,10 @@ type share struct {
 }
 
 // shares is the whole guard for a, built only from a's integers and the filter port.
-func (g *Guard) shares(a Addr) []share {
+func (g *Guard) shares(a Bridge) []share {
 	br, chain, gw, port := a.Bridge(), a.Chain(), a.Gateway(), strconv.Itoa(g.Port)
 
-	return []share{
+	s := []share{
 		{
 			// Before nat: docker's PREROUTING DNATs a guest's packet for 10.231.<slot>.1:<a
 			// published port> onto a container, after which it is FORWARD traffic that DOCKER
@@ -147,6 +216,14 @@ func (g *Guard) shares(a Addr) []share {
 			hooks: [][]string{{"INPUT", "-i", br, "-j", chain}},
 		},
 	}
+
+	// A docker egress bridge keeps FORWARD: an inbound published port is forwarded INTO it, and
+	// what a guest starts is already dropped in mangle PREROUTING, before it could be routed.
+	if !a.Unrouted() {
+		s[0].hooks = s[0].hooks[2:]
+	}
+
+	return s
 }
 
 // ipt runs iptables against table ("" is filter).
@@ -169,14 +246,14 @@ func (g *Guard) procSys() string {
 }
 
 // ipv6Path is a's bridge's disable_ipv6.
-func (g *Guard) ipv6Path(a Addr) string {
+func (g *Guard) ipv6Path(a Bridge) string {
 	return filepath.Join(g.procSys(), "net", "ipv6", "conf", a.Bridge(), "disable_ipv6")
 }
 
 // NoIPv6 turns IPv6 off on the bridge, and reads it back: a write that did not take is an error,
 // not a guard. Called before the bridge is up, so its link-local address is never assigned, and
 // again by Ensure on every wake and reconcile. A kernel built without IPv6 has nothing to turn off.
-func (g *Guard) NoIPv6(a Addr) error {
+func (g *Guard) NoIPv6(a Bridge) error {
 	err := g.Sysctl(g.ipv6Path(a), "1")
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -197,7 +274,7 @@ func (g *Guard) NoIPv6(a Addr) error {
 // IPv6Off reports whether a's bridge has IPv6 disabled, reading and writing nothing else: true on
 // a kernel with no IPv6 at all (no net/ipv6 under /proc/sys). A bridge whose file is missing on a
 // kernel that has IPv6 is not off.
-func (g *Guard) IPv6Off(a Addr) (bool, error) {
+func (g *Guard) IPv6Off(a Bridge) (bool, error) {
 	b, err := os.ReadFile(g.ipv6Path(a))
 
 	switch {
@@ -217,14 +294,14 @@ func (g *Guard) IPv6Off(a Addr) (bool, error) {
 // Install makes the bridge's chains and the rules that reach them, in every table. Idempotent.
 // On any failure it removes what it made, so the host is left either guarded or exactly as it
 // was - never with half a guard.
-func (g *Guard) Install(ctx context.Context, a Addr) error {
+func (g *Guard) Install(ctx context.Context, a Bridge) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
 	return g.install(ctx, a)
 }
 
-func (g *Guard) install(ctx context.Context, a Addr) error {
+func (g *Guard) install(ctx context.Context, a Bridge) error {
 	chain := a.Chain()
 	shares := g.shares(a)
 
@@ -276,14 +353,14 @@ func (g *Guard) install(ctx context.Context, a Addr) error {
 
 // Release removes the bridge's rules and chains from every table. Idempotent: a bridge that
 // never had them, or whose rules were already removed, is success.
-func (g *Guard) Release(ctx context.Context, a Addr) error {
+func (g *Guard) Release(ctx context.Context, a Bridge) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
 	return g.release(ctx, a)
 }
 
-func (g *Guard) release(ctx context.Context, a Addr) error {
+func (g *Guard) release(ctx context.Context, a Bridge) error {
 	chain := a.Chain()
 
 	var errs []error
@@ -349,13 +426,24 @@ func (g *Guard) holds(ctx context.Context, s share, chain string) bool {
 // And the IPv6 half: the bridge's disable_ipv6, which a sysctl reload or a network manager can
 // set back to 0, is read and - if it is not 1 - written and read back. Either half that cannot be
 // put back is an error, which the caller refuses the VM on.
-func (g *Guard) Ensure(ctx context.Context, a Addr) (repaired bool, err error) {
+func (g *Guard) Ensure(ctx context.Context, a Bridge) (repaired bool, err error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
 	tables, err := g.tablesWhole(ctx, a)
 	if err != nil {
 		return false, err
+	}
+
+	// A docker bridge's IPv6 is docker's to set (`--ipv6` on the network), not the guard's: writing
+	// its disable_ipv6 would change an interface docker owns, every 30 s, and report a repair that
+	// was never a removal. Its guests have no IPv6 route because the network has no IPv6 subnet.
+	if !a.Unrouted() {
+		if !tables {
+			return true, g.install(ctx, a)
+		}
+
+		return false, nil
 	}
 
 	v6off, _ := g.IPv6Off(a) // unreadable is not off: NoIPv6 below says why
@@ -378,24 +466,28 @@ func (g *Guard) Ensure(ctx context.Context, a Addr) (repaired bool, err error) {
 
 // Whole reports whether a's guard is in place, by the checks Ensure makes, and writes nothing:
 // what `sbx doctor` asks.
-func (g *Guard) Whole(ctx context.Context, a Addr) (bool, error) {
+func (g *Guard) Whole(ctx context.Context, a Bridge) (bool, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
 	return g.whole(ctx, a)
 }
 
-func (g *Guard) whole(ctx context.Context, a Addr) (bool, error) {
+func (g *Guard) whole(ctx context.Context, a Bridge) (bool, error) {
 	tables, err := g.tablesWhole(ctx, a)
 	if err != nil || !tables {
 		return false, err
+	}
+
+	if !a.Unrouted() {
+		return true, nil // docker owns its bridge's IPv6; see Ensure
 	}
 
 	return g.IPv6Off(a)
 }
 
 // tablesWhole is the iptables half of whole.
-func (g *Guard) tablesWhole(ctx context.Context, a Addr) (bool, error) {
+func (g *Guard) tablesWhole(ctx context.Context, a Bridge) (bool, error) {
 	chain := a.Chain()
 
 	for _, s := range g.shares(a) {

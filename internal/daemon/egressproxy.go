@@ -46,6 +46,12 @@ type egressProxy struct {
 	// are minutes, which makes a second finer granularity than the decision ever needs, and
 	// it keeps a busy download off the lock the wake path also takes.
 	lastTouch atomic.Int64
+
+	// guard is the host guard of a docker egress bridge whose filter this daemon hosts (nil for a
+	// microVM's bridge, whose guard the firecracker provider owns), and guardChecked when Ensure
+	// last ran for it.
+	guard        fc.Bridge
+	guardChecked time.Time
 }
 
 // Egress is the daemon's egress policy API. Writes through it reach the filters this daemon
@@ -176,6 +182,15 @@ func (d *daemon) reconcileEgress(found []provider.Unit) {
 			ports: egress.PortGrantsFromAllowList(allow)}
 	}
 
+	// Guard work shells out to iptables, so it is queued here and run after the lock is released
+	// (deferred before the lock, so it runs after the unlock): the wake path takes the same lock.
+	var guardOps []func()
+	defer func() {
+		for _, op := range guardOps {
+			op()
+		}
+	}()
+
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
@@ -193,6 +208,11 @@ func (d *daemon) reconcileEgress(found []provider.Unit) {
 			// sandbox name is what stops a new sandbox inheriting a stranger's credentials.
 			d.Credentials().Close(p.sandbox)
 
+			if p.guard != nil {
+				b, sandbox := p.guard, p.sandbox
+				guardOps = append(guardOps, func() { d.releaseEgressGuard(sandbox, b) })
+			}
+
 			continue
 		}
 
@@ -206,6 +226,12 @@ func (d *daemon) reconcileEgress(found []provider.Unit) {
 			if err := p.filter.SetPolicy(want.policy); err == nil {
 				logs.Default.Info(p.sandbox, "", "egress policy now %s (%s)", want.policy.Mode(), want.policy.Hash())
 			}
+		}
+
+		if p.guard != nil && time.Since(p.guardChecked) >= egressGuardCheckEvery {
+			p.guardChecked = time.Now()
+			b, sandbox := p.guard, p.sandbox
+			guardOps = append(guardOps, func() { d.ensureEgressGuard(sandbox, b) })
 		}
 	}
 
@@ -254,10 +280,13 @@ func (d *daemon) reconcileEgress(found []provider.Unit) {
 		// Any filter hosted here is on the host, so its loopback and link-local (cloud metadata)
 		// are the host's: refused whatever the sandbox's own policy allows, because that policy is
 		// written by the sandbox's caller and the filter dials as this daemon.
-		filter.Refuse = egress.HostLocal
-		if want.bridge != "" {
-			filter.Refuse = egress.VMRefuse(fc.Plan, d.vmWiden)
-		}
+		//
+		// A docker sandbox's filter gets the microVM's rule too, with its own block as the plan:
+		// private ranges and every subnet this host is on (its VPC, docker0) are refused unless the
+		// operator widens them. Measured 2026-12-21 (sbx v0.18.0, docker 29, Ubuntu 22.04): with
+		// only HostLocal, an allowed name that resolved to the VM's own private address
+		// (172-31-0-123.sslip.io under an allowed *.sslip.io) was dialled and answered.
+		filter.Refuse = hostedRefuse(want.bridge, d.vmWiden)
 
 		// Served through the vault's interception rather than the filter directly: a CONNECT to a
 		// destination a binding covers is terminated here so the request inside it can be read and
@@ -269,6 +298,26 @@ func (d *daemon) reconcileEgress(found []provider.Unit) {
 
 		d.egress[gw] = &egressProxy{sandbox: want.sandbox, ln: ln, filter: filter, vault: vault,
 			declared: want.declared, savedAt: want.savedAt}
+
+		// The host half of the door, for a docker bridge. A microVM's bridge (want.bridge) is
+		// guarded by the firecracker provider before it is up.
+		if want.bridge == "" {
+			proxy := d.egress[gw]
+			sandbox, gateway := want.sandbox, gw
+			guardOps = append(guardOps, func() {
+				if b, ok := d.installEgressGuard(sandbox, gateway); ok {
+					d.mu.Lock()
+					if cur, live := d.egress[gateway]; live && cur == proxy {
+						proxy.guard, proxy.guardChecked = b, time.Now()
+					} else {
+						d.mu.Unlock()
+						d.releaseEgressGuard(sandbox, b) // the filter went while the guard was made
+						return
+					}
+					d.mu.Unlock()
+				}
+			})
+		}
 		logs.Default.Info(want.sandbox, "", "egress filter on %s: %s (%s)", addr, want.policy.Mode(), want.policy.Hash())
 	}
 }
