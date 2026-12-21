@@ -22,8 +22,6 @@ At release time, Breaking and Changed become the note's "Before you upgrade", Ad
 
 ## Breaking
 
-- `sbx serve` on native docker now closes the host to a filtered sandbox and refuses private ranges in its filter; open a range with `--vm-egress-allow`.
-
 ## Added
 
 ## Changed
