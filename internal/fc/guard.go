@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -70,6 +72,10 @@ type Guard struct {
 	// ProcSys is where the sysctls are read and written: "" is /proc/sys. A field so tests use a
 	// directory of their own.
 	ProcSys string
+
+	// Iface finds the host interface that holds a gateway: nil is IfaceFor. A field so tests
+	// need no bridge.
+	Iface func(gw string) (string, error)
 
 	// Port is the one the guests may reach on their gateway: the egress filter's.
 	Port int
@@ -138,17 +144,42 @@ func (b EgressBridge) Bridge() string  { return b.Iface }
 func (b EgressBridge) Gateway() string { return b.GW }
 func (b EgressBridge) Unrouted() bool  { return false }
 
-// Chain is SBX-EG<third octet>-<fourth octet> of the gateway: sbx gives each sandbox a /24 of its
-// own block (provider.EgressBlock), so the gateway names the bridge, and the name stays under
-// iptables' 28 characters whatever docker calls the interface.
+// Chain is SBX-EG<a>-<b>-<c>-<d> of the gateway: sbx gives each sandbox a /24 of its own block
+// (provider.EgressBlock), so the gateway names the bridge, and the name stays under iptables'
+// 28 characters (21 at most) whatever docker calls the interface.
+//
+// All four octets, not the last three: the block is two /16s (198.18 and 198.19), and a name that
+// dropped the first octet gave 198.18.5.1 and 198.19.5.1 the same chain - the second sandbox's
+// install would then reuse or flush the first one's. A gateway that is not IPv4 has no name, and
+// Install refuses an empty one rather than writing rules under a made-up chain.
 func (b EgressBridge) Chain() string {
-	parts := strings.Split(b.GW, ".")
-	if len(parts) != 4 {
-		return "SBX-EG-" + strings.ReplaceAll(b.GW, ":", "")
+	a, err := netip.ParseAddr(b.GW)
+	if err != nil || !a.Is4() {
+		return ""
 	}
 
-	return "SBX-EG" + parts[1] + "-" + parts[2] + "-" + parts[3]
+	o := a.As4()
+
+	return fmt.Sprintf("SBX-EG%d-%d-%d-%d", o[0], o[1], o[2], o[3])
 }
+
+// Peers is the bridge's own /24 (egressSubnetBits in internal/provider: sbx gives each sandbox
+// one), "" for a gateway that is not IPv4. With br_netfilter loaded, a frame one service of the
+// sandbox sends another is bridged and still traverses mangle PREROUTING on the bridge, where the
+// chain's final DROP would cut it: the chain lets traffic for the subnet through, except what is
+// addressed to the gateway, which is the host.
+func (b EgressBridge) Peers() string {
+	a, err := netip.ParseAddr(b.GW)
+	if err != nil || !a.Is4() {
+		return ""
+	}
+
+	return netip.PrefixFrom(a, egressBridgeBits).Masked().String()
+}
+
+// egressBridgeBits is the prefix length of a docker egress bridge's subnet. It repeats
+// provider.egressSubnetBits, which fc cannot import; a provider test pins the two together.
+const egressBridgeBits = 24
 
 // IfaceFor is the host interface that holds gw, read from the host's interfaces. A gateway no
 // interface holds is an error: there is nothing to guard, and nothing to bind a filter to either.
@@ -221,6 +252,18 @@ func (g *Guard) shares(a Bridge) []share {
 	// what a guest starts is already dropped in mangle PREROUTING, before it could be routed.
 	if !a.Unrouted() {
 		s[0].hooks = s[0].hooks[2:]
+	}
+
+	// Traffic between the sandbox's own services. With br_netfilter a bridged frame is seen by
+	// PREROUTING too, and the final DROP would cut service-to-service traffic. iptables takes one
+	// -d per rule, so "the subnet except the gateway" is two rules in this order: the gateway is
+	// dropped first (the host, which the filter port above already let through), then the rest of
+	// the subnet returns. Mangle only: the filter table's INPUT sees only what is for the host.
+	if p, ok := a.(interface{ Peers() string }); ok && p.Peers() != "" {
+		last := len(s[0].rules) - 1
+		s[0].rules = slices.Concat(s[0].rules[:last],
+			[][]string{{"-d", gw, "-j", "DROP"}, {"-d", p.Peers(), "-j", "RETURN"}},
+			s[0].rules[last:])
 	}
 
 	return s
@@ -303,7 +346,24 @@ func (g *Guard) Install(ctx context.Context, a Bridge) error {
 
 func (g *Guard) install(ctx context.Context, a Bridge) error {
 	chain := a.Chain()
+	if chain == "" {
+		return fmt.Errorf("no chain name for gateway %q: only an IPv4 gateway can be guarded", a.Gateway())
+	}
+
 	shares := g.shares(a)
+
+	// A chain of this name that is not whole and names another gateway is somebody else's (or a
+	// bug's): rebuilding it would flush rules that belong to a different bridge. Looked at before
+	// anything is made, so the refusal leaves the host exactly as it was.
+	for _, s := range shares {
+		if g.ipt(ctx, s.table, "-n", "-L", chain) == nil && !g.holds(ctx, s, chain) {
+			if other := g.foreignGateway(ctx, s, chain, a.Gateway()); other != "" {
+				return fmt.Errorf("chain %s already exists and its rules name %s, not %s: not rewriting "+
+					"another bridge's chain. Inspect it with `iptables -S %s`; remove it with "+
+					"`iptables -F %s && iptables -X %s` if it is stale", chain, other, a.Gateway(), chain, chain, chain)
+			}
+		}
+	}
 
 	// Every chain filled before anything jumps to one: a jump to a chain still being written
 	// would be a moment with the rules half there.
@@ -362,6 +422,9 @@ func (g *Guard) Release(ctx context.Context, a Bridge) error {
 
 func (g *Guard) release(ctx context.Context, a Bridge) error {
 	chain := a.Chain()
+	if chain == "" {
+		return nil // never installed under no name
+	}
 
 	var errs []error
 
@@ -405,6 +468,37 @@ func Available() error {
 	return nil
 }
 
+// foreignGateway is the first destination (-d) the chain's rules name that is not gw, or "". A
+// destination with a prefix length other than /32 is a subnet rule (the bridge's peers), not a
+// gateway.
+func (g *Guard) foreignGateway(ctx context.Context, s share, chain, gw string) string {
+	args := []string{"-S", chain}
+	if s.table != "" {
+		args = append([]string{"-t", s.table}, args...)
+	}
+
+	out, err := g.Run(ctx, args...)
+	if err != nil {
+		return ""
+	}
+
+	for _, line := range strings.Split(out, "\n") {
+		f := strings.Fields(line)
+		for i := 0; i+1 < len(f); i++ {
+			if f[i] != "-d" {
+				continue
+			}
+
+			d := strings.TrimSuffix(f[i+1], "/32")
+			if !strings.Contains(d, "/") && d != gw {
+				return d
+			}
+		}
+	}
+
+	return ""
+}
+
 // holds reports whether chain in s's table has every rule s gives it.
 func (g *Guard) holds(ctx context.Context, s share, chain string) bool {
 	for _, r := range s.rules {
@@ -437,7 +531,8 @@ func (g *Guard) Ensure(ctx context.Context, a Bridge) (repaired bool, err error)
 
 	// A docker bridge's IPv6 is docker's to set (`--ipv6` on the network), not the guard's: writing
 	// its disable_ipv6 would change an interface docker owns, every 30 s, and report a repair that
-	// was never a removal. Its guests have no IPv6 route because the network has no IPv6 subnet.
+	// was never a removal. The guard is IPv4 only, and a guest's link-local fe80:: needs no route, so a
+	// host service on [::] stays reachable while IPv6 is on; the daemon warns (EgressIPv6On).
 	if !a.Unrouted() {
 		if !tables {
 			return true, g.install(ctx, a)

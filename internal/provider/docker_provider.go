@@ -420,7 +420,12 @@ func (d *dockerProvider) Create(_ context.Context, sandbox string, slot, _ int, 
 		// cannot, the same filter runs as a container on the bridge instead, which is on the
 		// right side of the VM boundary by construction. Either way the workload has no route
 		// out of its own, so the proxy is the only door.
-		if hosted = bindable(gw); hosted != nil {
+		//
+		// Where it does, the host is closed to the bridge's guests now, before a container is
+		// on it (guardEgressBridge); the daemon re-checks it on every pass.
+		if hosted = bindable(gw); hosted == nil {
+			guardEgressBridge(gw)
+		} else {
 			fs, err := d.ensureFilterContainer(sandbox, svc.DeclaredPolicy(),
 				egress.PortGrantsFromAllowList(svc.EgressAllow))
 

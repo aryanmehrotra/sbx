@@ -47,9 +47,11 @@ type egressProxy struct {
 	// it keeps a busy download off the lock the wake path also takes.
 	lastTouch atomic.Int64
 
-	// guard is the host guard of a docker egress bridge whose filter this daemon hosts (nil for a
-	// microVM's bridge, whose guard the firecracker provider owns), and guardChecked when Ensure
-	// last ran for it.
+	// guardWanted is true for a docker egress bridge whose filter this daemon hosts (a microVM's
+	// bridge is guarded by the firecracker provider). guard is what is installed - nil until an
+	// install succeeds, so a failed one is retried (guardDecision) - and guardChecked when the
+	// last install or Ensure was started.
+	guardWanted  bool
 	guard        fc.Bridge
 	guardChecked time.Time
 }
@@ -185,6 +187,11 @@ func (d *daemon) reconcileEgress(found []provider.Unit) {
 	// Guard work shells out to iptables, so it is queued here and run after the lock is released
 	// (deferred before the lock, so it runs after the unlock): the wake path takes the same lock.
 	var guardOps []func()
+
+	// Once per daemon, before the first reconcile's own installs: chains left by bridges that went
+	// while no daemon was watching.
+	d.egressSweepOnce.Do(func() { guardOps = append(guardOps, d.sweepOrphanEgressGuards) })
+
 	defer func() {
 		for _, op := range guardOps {
 			op()
@@ -228,10 +235,19 @@ func (d *daemon) reconcileEgress(found []provider.Unit) {
 			}
 		}
 
-		if p.guard != nil && time.Since(p.guardChecked) >= egressGuardCheckEvery {
+		switch guardDecision(p.guardWanted, p.guard != nil, p.guardChecked, time.Now()) {
+		case guardEnsure:
 			p.guardChecked = time.Now()
-			b, sandbox := p.guard, p.sandbox
-			guardOps = append(guardOps, func() { d.ensureEgressGuard(sandbox, b) })
+			b, sandbox, proxy, gateway := p.guard, p.sandbox, p, gw
+			guardOps = append(guardOps, func() { d.setGuard(gateway, proxy, d.ensureEgressGuard(sandbox, b)) })
+		case guardInstall:
+			p.guardChecked = time.Now()
+			sandbox, proxy, gateway := p.sandbox, p, gw
+			guardOps = append(guardOps, func() {
+				if b, ok := d.installEgressGuard(sandbox, gateway); ok {
+					d.setGuard(gateway, proxy, b)
+				}
+			})
 		}
 	}
 
@@ -296,30 +312,44 @@ func (d *daemon) reconcileEgress(found []provider.Unit) {
 		srv := &http.Server{Handler: credvault.Intercept(filter, vault)}
 		go func() { _ = srv.Serve(ln) }()
 
-		d.egress[gw] = &egressProxy{sandbox: want.sandbox, ln: ln, filter: filter, vault: vault,
+		proxy := &egressProxy{sandbox: want.sandbox, ln: ln, filter: filter, vault: vault,
 			declared: want.declared, savedAt: want.savedAt}
+		d.egress[gw] = proxy
 
 		// The host half of the door, for a docker bridge. A microVM's bridge (want.bridge) is
-		// guarded by the firecracker provider before it is up.
+		// guarded by the firecracker provider before it is up. The docker provider installs it too,
+		// when it makes the bridge and before a container is on it; this is the second layer, for a
+		// bridge made by an older sbx or whose rules were flushed, and it is retried every
+		// egressGuardCheckEvery until it is in place (guardDecision).
 		if want.bridge == "" {
-			proxy := d.egress[gw]
+			proxy.guardWanted, proxy.guardChecked = true, time.Now()
 			sandbox, gateway := want.sandbox, gw
 			guardOps = append(guardOps, func() {
 				if b, ok := d.installEgressGuard(sandbox, gateway); ok {
-					d.mu.Lock()
-					if cur, live := d.egress[gateway]; live && cur == proxy {
-						proxy.guard, proxy.guardChecked = b, time.Now()
-					} else {
-						d.mu.Unlock()
-						d.releaseEgressGuard(sandbox, b) // the filter went while the guard was made
-						return
-					}
-					d.mu.Unlock()
+					d.setGuard(gateway, proxy, b)
 				}
 			})
 		}
 		logs.Default.Info(want.sandbox, "", "egress filter on %s: %s (%s)", addr, want.policy.Mode(), want.policy.Hash())
 	}
+}
+
+// setGuard records the guard installed for gw's proxy. A filter that went while the guard was
+// made leaves a guard nobody will release, so it is released here.
+func (d *daemon) setGuard(gw string, proxy *egressProxy, b fc.Bridge) {
+	d.mu.Lock()
+
+	if cur, live := d.egress[gw]; live && cur == proxy {
+		proxy.guard = b
+		d.mu.Unlock()
+
+		return
+	}
+
+	sandbox := proxy.sandbox
+	d.mu.Unlock()
+
+	d.releaseEgressGuard(sandbox, b)
 }
 
 // watchEgress applies a live policy written by another process - `sbx egress` - to the filters

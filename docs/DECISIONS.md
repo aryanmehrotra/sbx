@@ -1085,9 +1085,12 @@ t3.small (Ubuntu 22.04, docker 29, sbx v0.18.0, gVisor 20261221.0): a deny-polic
 the VM's private address on two ports and a listener on `172.17.0.1:4318` by dialling them
 directly, and reached the VM's private address through its filter by an allowed `*.sslip.io` name.
 Now the hosted docker filter uses `egress.VMRefuse` with `198.18.0.0/15` as its plan, and the
-daemon installs `fc.Guard` on the bridge (`fc.EgressBridge`), keeping FORWARD so an inbound published
-port still works. It warns rather than refuses when the guard cannot be installed, because the
-sandbox is already running by the time its filter is reconciled. A container filter is unchanged:
+docker provider installs `fc.Guard` on the bridge (`fc.EgressBridge`) when it makes it, before a
+container is on it, and the daemon installs, retries and re-checks it, keeping FORWARD so an inbound
+published port still works. The chain is named by all four octets of the gateway, takes the bridge's
+own /24 through mangle (br_netfilter shows bridged frames to PREROUTING), and a daemon sweeps the
+chains of bridges that are gone. It warns rather than refuses when the guard cannot be installed,
+because the sandbox is already running by the time its filter is reconciled. It is IPv4 only. A container filter is unchanged:
 its refusal list is `egress.Doors`, and its host is a VM the operator owns.
 
 ---

@@ -93,11 +93,17 @@ A VMM (virtual machine monitor) is the host process that runs one VM; here it is
   sbx's own ports bind to `127.0.0.1`, so the OpenSandbox API and the daemon do not answer on the
   gateway. Where `sbx serve` hosts a docker sandbox's filter itself (native docker on Linux), it
   closes the host to that bridge with the same guard as a microVM's, minus the FORWARD drops that
-  would cut an inbound published port: chains `SBX-EG<octets>` in INPUT and in mangle PREROUTING
-  (before docker's DNAT) let a guest reach only the filter port and replies. It is re-checked every
-  30 s and removed with the filter. Where iptables is missing or a rule is refused, the daemon logs
-  a warning and the host stays open, so check `iptables -S` before trusting it.
-  `SBX_FC_FIREWALL=unmanaged` turns it off and makes the host yours to close. Where the filter is a
+  would cut an inbound published port: chains `SBX-EG<a-b-c-d>` (the gateway's four octets, so
+  `198.18.5.1` is `SBX-EG198-18-5-1`) in INPUT and in mangle PREROUTING (before docker's DNAT) let a
+  guest reach only the filter port, replies, and the other services of its own sandbox. The guard is
+  installed when the bridge is created, before a container is on it, and again by the daemon; it is
+  re-checked every 30 s (a guard that failed to install is retried on the same clock) and removed
+  with the filter. At startup the daemon removes the chains of bridges that no longer exist. It is
+  IPv4 only: a guest brings up an `fe80::` address with no route, so while docker leaves IPv6 on the
+  bridge, a host service bound to `[::]` answers there, and the daemon logs a warning. Set
+  `net.ipv6.conf.<bridge>.disable_ipv6=1` or bind such a service to IPv4. Where iptables is
+  missing or a rule is refused, a warning is logged and the host stays open, so check `iptables -S`
+  before trusting it. `SBX_FC_FIREWALL=unmanaged` turns it off and makes the host yours to close. Where the filter is a
   container, sbx writes no rule and INPUT is yours to close.
 - A filter the daemon hosts also refuses private ranges (RFC 1918, CGNAT, ULA), every subnet a host
   interface is on, and sbx's own `198.18.0.0/15`, docker's as well as a microVM's. An allowed name

@@ -146,6 +146,7 @@ type daemon struct {
 	// egressGuard closes the host to the guests of the docker bridges whose filters this daemon
 	// hosts (guardForEgress); built once, nil when the operator manages the firewall.
 	egressGuardOnce sync.Once
+	egressSweepOnce sync.Once
 	egressGuard     *fc.Guard
 
 	// discovering serialises discover(). The ticker was its only caller until the OpenSandbox
@@ -234,7 +235,7 @@ func Serve(args []string) error {
 	vmEgressAllow := fs.String("vm-egress-allow", envOr("SBX_VM_EGRESS_ALLOW", ""), "comma-separated CIDRs an egress filter this daemon hosts (microVM, or docker on Linux) may reach although they are private or on a host subnet (e.g. 10.20.0.0/16 for a registry on the VPC); none unless set")
 
 	osbNoJailer := fs.Bool("osb-insecure-no-jailer", false, "serve --osb-addr on --provider firecracker with SBX_FC_JAILER=off: every sandbox's VMM then runs as unconfined root, so a guest that escapes into it has this host")
-	fcFirewall := fs.String("fc-firewall", envOr(fc.FirewallEnv, string(fc.FirewallManaged)), "managed: sbx closes this host to microVM guests and refuses a VM it cannot guard; unmanaged: this host's own firewall does, and sbx writes no rule (the operator's responsibility, SECURITY.md)")
+	fcFirewall := fs.String("fc-firewall", envOr(fc.FirewallEnv, string(fc.FirewallManaged)), "managed: sbx closes this host to microVM guests and refuses a VM it cannot guard, and closes it to the docker egress bridges whose filter this daemon hosts; unmanaged: this host's own firewall does, and sbx writes no rule (the operator's responsibility, SECURITY.md)")
 	poolFreeze := fs.Bool("osb-pool-freeze", false, "freeze --osb-pool members while they wait (no idle CPU), at the cost of a thaw per claim; on firecracker, keep members paused in RAM instead of asleep on disk (faster claim, costs their memory)")
 
 	var only stringList

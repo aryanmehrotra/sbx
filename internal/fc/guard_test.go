@@ -3,6 +3,7 @@ package fc
 import (
 	"context"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -46,6 +47,29 @@ func (f *fakeTables) run(_ context.Context, args ...string) (string, error) {
 	table := ""
 	if args[0] == "-t" {
 		table, args = args[1]+"/", args[2:]
+	}
+
+	if args[0] == "-S" { // -S [chain]: what an inspection of the table prints
+		var b strings.Builder
+
+		for _, name := range slices.Sorted(maps.Keys(f.chains)) {
+			inTable := strings.HasPrefix(name, table) && (table != "" || !strings.Contains(name, "/"))
+			c := strings.TrimPrefix(name, table)
+
+			if !inTable || (len(args) > 1 && c != args[1]) {
+				continue
+			}
+
+			if strings.HasPrefix(c, "SBX-") {
+				b.WriteString("-N " + c + "\n")
+			}
+
+			for _, r := range f.chains[name] {
+				b.WriteString("-A " + c + " " + r + "\n")
+			}
+		}
+
+		return b.String(), nil
 	}
 
 	if args[0] == "-n" { // -n -L chain
