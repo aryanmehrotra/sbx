@@ -306,6 +306,18 @@ func TestGuardLiveEgressBridge(t *testing.T) {
 				raw, _ := exec.Command("iptables", "-t", "mangle", "-S", b.Chain()).CombinedOutput()
 				t.Errorf("Ensure on a whole guard = %v, %v; rules:\n%s%s", repaired, err, out, raw)
 			}
+
+			// The rewrite of a live chain inserts by position: the kernel must take it, and leave
+			// the chain whole.
+			if out, err := exec.Command("iptables", "-t", "mangle", "-D", b.Chain(), "1").CombinedOutput(); err != nil {
+				t.Fatalf("spoiling the chain: %v: %s", err, out)
+			}
+
+			for i, want := range []bool{true, false} {
+				if repaired, err := g.Ensure(ctx, b); err != nil || repaired != want {
+					t.Errorf("Ensure %d after a lost rule = %v, %v, want %v", i+1, repaired, err, want)
+				}
+			}
 		})
 	}
 }

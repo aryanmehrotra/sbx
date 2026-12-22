@@ -530,12 +530,22 @@ func (g *Guard) install(ctx context.Context, a Bridge) error {
 }
 
 // replace rewrites a chain that traffic is going through, without a moment when it lets more
-// through than before or after: the new rules go in above the old ones, the final DROP first, so
-// the chain is closed until the rules above it are back, and the old rules below are then
-// unreachable and deleted.
+// through than before or after. The final DROP goes in first, above the old rules, so the chain
+// is closed; the others then go in above it from the top down, so every state an interrupted
+// rewrite can leave is the new chain's own first rules followed by a DROP. The old rules below
+// are unreachable, and deleted.
 func (g *Guard) replace(ctx context.Context, s share, chain string) error {
-	for i := len(s.rules) - 1; i >= 0; i-- {
-		if err := g.ipt(ctx, s.table, append([]string{"-I", chain, "1"}, s.rules[i]...)...); err != nil {
+	insert := func(at int, rule []string) error {
+		return g.ipt(ctx, s.table, append([]string{"-I", chain, strconv.Itoa(at)}, rule...)...)
+	}
+
+	last := len(s.rules) - 1
+	if err := insert(1, s.rules[last]); err != nil {
+		return err
+	}
+
+	for i, r := range s.rules[:last] {
+		if err := insert(i+1, r); err != nil {
 			return err
 		}
 	}

@@ -255,6 +255,8 @@ func Serve(args []string) error {
 		return fmt.Errorf("--vm-egress-allow: %w", err)
 	}
 
+	warnShadowedWiden(vmWiden)
+
 	if len(only) == 0 {
 		if v := os.Getenv("SBX_ONLY"); v != "" {
 			only = stringList{v}

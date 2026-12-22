@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"net/netip"
 	"slices"
 	"strings"
 	"testing"
@@ -145,5 +146,104 @@ func TestANewNetworkOnATrackedGatewayGetsNoOldDoor(t *testing.T) {
 
 	if d.guards[passGW].door {
 		t.Error("the old bridge's door is still wanted")
+	}
+}
+
+// With no unit to say what a replaced network wants, it is guarded closed, and the filtered
+// service that turns up later gets its port.
+func TestAReplacedNetworkNobodyAsksForIsClosedUntilAFilterReturns(t *testing.T) {
+	ifaces := map[string]string{passGW: "br-old"}
+	i := &ipt{}
+	g := testGuard(i, ifaces)
+	stale := false
+	g.Run = func(ctx context.Context, args ...string) (string, error) {
+		if stale && slices.Contains(args, "-C") && slices.Contains(args, "--dport") {
+			return "", nil // the old bridge's port, still in the chain
+		}
+
+		return i.run(ctx, args...)
+	}
+	d := &daemon{egressGuard: g}
+	now := time.Now()
+	doors := func() (n int) {
+		for _, c := range rulesMade(i.cmds) {
+			if strings.Contains(c, "--dport") {
+				n++
+			}
+		}
+
+		return n
+	}
+
+	runPass(d, context.Background(), filtered, now)
+
+	ifaces[passGW], stale, i.cmds = "br-new", true, nil
+
+	runPass(d, context.Background(), nil, now.Add(time.Minute))
+
+	if len(rulesMade(i.cmds)) == 0 || doors() != 0 {
+		t.Fatalf("the replaced bridge was guarded with %q", rulesMade(i.cmds))
+	}
+
+	stale, i.cmds = false, nil
+
+	runPass(d, context.Background(), filtered, now.Add(2*time.Minute))
+
+	if doors() == 0 {
+		t.Fatalf("the filtered service got no port: %q", i.cmds)
+	}
+}
+
+// A check the pass's deadline cuts short is done again by the next pass, and does not report an
+// open host.
+func TestACheckCutShortRetriesAndDoesNotCallTheHostOpen(t *testing.T) {
+	for _, guarded := range []bool{false, true} {
+		var buf strings.Builder
+
+		prev := logs.Default.SetOutput(&buf)
+
+		i := &ipt{}
+		g := testGuard(i, map[string]string{passGW: "br-a"})
+		d := &daemon{egressGuard: g}
+		now := time.Now()
+
+		if guarded {
+			runPass(d, context.Background(), filtered, now)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		g.Run = func(context.Context, ...string) (string, error) {
+			cancel() // the deadline passes during this command
+
+			return "", context.Canceled
+		}
+
+		buf.Reset()
+		d.egressSwept = now.Add(time.Minute) // no sweep, so the deadline lands in the guard's own work
+		runPass(d, ctx, filtered, now.Add(time.Minute))
+		logs.Default.SetOutput(prev)
+
+		if !d.guards[passGW].checked.IsZero() {
+			t.Errorf("guarded=%v: not retried on the next pass", guarded)
+		}
+
+		if out := buf.String(); !strings.Contains(out, "in time") || strings.Contains(out, "open") {
+			t.Errorf("guarded=%v: logged %q", guarded, out)
+		}
+	}
+}
+
+func TestAWideningOfSbxsOwnAddressesIsWarnedOfOnce(t *testing.T) {
+	for cidr, warned := range map[string]bool{"10.0.0.0/8": true, "198.19.0.0/24": true, "10.20.0.0/16": false} {
+		var buf strings.Builder
+
+		prev := logs.Default.SetOutput(&buf)
+
+		warnShadowedWiden([]netip.Prefix{netip.MustParsePrefix(cidr)})
+		logs.Default.SetOutput(prev)
+
+		if got := strings.Count(buf.String(), "never opened"); (got == 1) != warned || got > 1 {
+			t.Errorf("%s: logged %q", cidr, buf.String())
+		}
 	}
 }
