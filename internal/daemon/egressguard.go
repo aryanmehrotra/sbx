@@ -96,12 +96,6 @@ func (d *daemon) planEgressGuards(found []provider.Unit, now time.Time) (ops []f
 		}
 	}
 
-	// Chains left by bridges that went while nothing was watching. Before this pass's installs.
-	if now.Sub(d.egressSwept) >= egressGuardCheckEvery {
-		d.egressSwept = now
-		ops = append(ops, d.guardOp(func() { d.egressSwept = time.Time{} }, d.sweepOrphanEgressGuards))
-	}
-
 	if d.guards == nil {
 		d.guards = map[string]*egressGuard{}
 	}
@@ -159,11 +153,20 @@ func (d *daemon) planEgressGuards(found []provider.Unit, now time.Time) (ops []f
 		}
 	}
 
+	// Chains left by bridges that went while nothing was watching. Last, so that a slow sweep
+	// never takes the pass's time from an install or a repair; it skips a chain whose bridge is up.
+	if now.Sub(d.egressSwept) >= egressGuardCheckEvery {
+		d.egressSwept = now
+		ops = append(ops, d.guardOp(func() { d.egressSwept = time.Time{} }, d.sweepOrphanEgressGuards))
+	}
+
 	return ops
 }
 
 // guardOp is one piece of a pass's iptables work. The pass has one deadline for all of it; a
-// piece it left no time for, or cut short, calls notRun, under d.mu, so that the next pass does it.
+// piece it left no time to start calls notRun, under d.mu, so that the next pass does it. One cut
+// short part way waits for the usual check instead: on a stuck host, retrying it on every pass
+// would hold each pass for the whole deadline.
 func (d *daemon) guardOp(notRun func(), run func(context.Context)) func(context.Context) {
 	return func(ctx context.Context) {
 		if ctx.Err() != nil {
@@ -176,14 +179,6 @@ func (d *daemon) guardOp(notRun func(), run func(context.Context)) func(context.
 		}
 
 		run(ctx)
-
-		// Time ran out part way through: what it did is not known, so the next pass does it again.
-		if ctx.Err() != nil {
-			d.mu.Lock()
-			defer d.mu.Unlock()
-
-			notRun()
-		}
 	}
 }
 
@@ -244,7 +239,8 @@ func (d *daemon) installEgressGuard(ctx context.Context, sandbox, gw string) (fc
 func (d *daemon) installGuard(ctx context.Context, sandbox, gw string, door, fresh bool) (fc.Bridge, bool) {
 	b, ok, warn := d.tryInstallEgressGuard(ctx, sandbox, gw, door, fresh)
 	if !ok && warn != "" && ctx.Err() != nil {
-		warn = guardTimedOut(gw) // an install cut short says nothing about the host
+		warn = fmt.Sprintf("egress guard on %s is not installed yet, it could not be done in time: the host "+
+			"may be open to this sandbox's guests until a later check installs it", gw)
 	}
 
 	if warn != "" {
@@ -262,7 +258,7 @@ func (d *daemon) installGuard(ctx context.Context, sandbox, gw string, door, fre
 }
 
 func guardTimedOut(on string) string {
-	return fmt.Sprintf("egress guard on %s could not be checked in time; it is tried again on the next pass", on)
+	return fmt.Sprintf("egress guard on %s could not be checked in time; it is tried again", on)
 }
 
 // guardWarnChanged records msg as gw's latest install failure and reports whether it differs from
@@ -460,7 +456,12 @@ func (d *daemon) sweepOrphanEgressGuards(ctx context.Context) {
 	switch {
 	case err == nil:
 		d.guardWarnChanged("sweep", "")
-	case !errors.Is(err, fc.ErrNoFirewall) && ctx.Err() == nil && d.guardWarnChanged("sweep", err.Error()):
+	case errors.Is(err, fc.ErrNoFirewall):
+	case ctx.Err() != nil:
+		if d.guardWarnChanged("sweep", "timeout") {
+			logs.Default.Warn("", "", "egress guard sweep did not finish in time; it is tried again")
+		}
+	case d.guardWarnChanged("sweep", err.Error()):
 		logs.Default.Warn("", "", "egress guard sweep: %v", err)
 	}
 }

@@ -102,10 +102,10 @@ A VMM (virtual machine monitor) is the host process that runs one VM; here it is
   again before sbx starts an existing container (as root or with `CAP_NET_ADMIN`), and by the daemon
   every 30 s, which also retries a failed install and rewrites a chain whose rules are missing,
   extra or out of order. The check before a start is for docker only: do not rely on it with podman.
-  A new bridge takes no filter port from a chain an older bridge left behind when `sbx create`
-  completes the install, or the daemon sees the bridge replaced. Where `sbx create` could not
-  install the guard or was interrupted, a deny bridge on a reused address can keep that port open:
-  delete the old `SBX-EG` chain by hand. The daemon removes it once the bridge is gone,
+  A new bridge takes no filter port from a chain an older bridge on the same address left behind:
+  a port is kept only where the chain is already hooked to that bridge. So a daemon that sees a
+  network replaced and no sandbox of its own on it closes the port another daemon opened there,
+  until that one's next check. The daemon removes it once the bridge is gone,
   not when a container is only missing from one discovery pass, and sweeps the chains of bridges
   that no longer exist. A deny service created by an earlier sbx carries no label, so the daemon
   finds it only while it is running.

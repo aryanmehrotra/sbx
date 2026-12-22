@@ -194,8 +194,8 @@ func TestAReplacedNetworkNobodyAsksForIsClosedUntilAFilterReturns(t *testing.T) 
 	}
 }
 
-// A check the pass's deadline cuts short is done again by the next pass, and does not report an
-// open host.
+// A check the pass's deadline cuts short is done again at the usual interval, not on every pass.
+// An install cut short says the host may be open; a repair check does not.
 func TestACheckCutShortRetriesAndDoesNotCallTheHostOpen(t *testing.T) {
 	for _, guarded := range []bool{false, true} {
 		var buf strings.Builder
@@ -223,11 +223,11 @@ func TestACheckCutShortRetriesAndDoesNotCallTheHostOpen(t *testing.T) {
 		runPass(d, ctx, filtered, now.Add(time.Minute))
 		logs.Default.SetOutput(prev)
 
-		if !d.guards[passGW].checked.IsZero() {
-			t.Errorf("guarded=%v: not retried on the next pass", guarded)
+		if !d.guards[passGW].checked.Equal(now.Add(time.Minute)) {
+			t.Errorf("guarded=%v: retried off the usual interval", guarded)
 		}
 
-		if out := buf.String(); !strings.Contains(out, "in time") || strings.Contains(out, "open") {
+		if out := buf.String(); !strings.Contains(out, "in time") || strings.Contains(out, "may be open") == guarded {
 			t.Errorf("guarded=%v: logged %q", guarded, out)
 		}
 	}
@@ -245,5 +245,40 @@ func TestAWideningOfSbxsOwnAddressesIsWarnedOfOnce(t *testing.T) {
 		if got := strings.Count(buf.String(), "never opened"); (got == 1) != warned || got > 1 {
 			t.Errorf("%s: logged %q", cidr, buf.String())
 		}
+	}
+}
+
+// The sweep runs after the installs, so a slow one cannot keep a bridge from being guarded.
+func TestTheSweepRunsAfterTheInstalls(t *testing.T) {
+	i := &ipt{}
+	d := &daemon{egressGuard: testGuard(i, map[string]string{passGW: "br-a"})}
+	runPass(d, context.Background(), filtered, time.Now())
+
+	hook := slices.IndexFunc(i.cmds, func(c string) bool { return strings.HasPrefix(c, "-I INPUT") })
+	sweep := slices.Index(i.cmds[hook+1:], "-S") // the listing of every rule is the sweep's last look
+
+	if hook < 0 || sweep < 0 || i.cmds[0] == "-S" {
+		t.Fatalf("the sweep did not come after the install: %q", i.cmds)
+	}
+}
+
+// A chain left by an older bridge on the same address is not hooked to the new interface, and its
+// port is not carried over, even when the daemon never saw the old bridge.
+func TestAnUnhookedChainGivesADenyBridgeNoPort(t *testing.T) {
+	i := &ipt{}
+	g := testGuard(i, map[string]string{passGW: "br-new"})
+	g.Run = func(ctx context.Context, args ...string) (string, error) {
+		if slices.Contains(args, "-C") && slices.Contains(args, "--dport") {
+			return "", nil // the old bridge's port, still in the chain
+		}
+
+		return i.run(ctx, args...)
+	}
+	d := &daemon{egressGuard: g}
+	runPass(d, context.Background(), denied, time.Now())
+
+	made := rulesMade(i.cmds)
+	if len(made) == 0 || slices.ContainsFunc(made, func(c string) bool { return strings.Contains(c, "--dport") }) {
+		t.Fatalf("rules made %q", made)
 	}
 }

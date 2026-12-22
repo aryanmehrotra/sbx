@@ -562,14 +562,28 @@ func (g *Guard) replace(ctx context.Context, s share, chain string) error {
 }
 
 // keepDoor is a with the door kept that its chains already have: another service's filter, see
-// EgressBridge.NoDoor. A bridge that was just made (Fresh) inherits none.
+// EgressBridge.NoDoor. A bridge that was just made (Fresh) inherits none, and neither does one
+// whose interface is not hooked to the chain: that chain is an older bridge's on the same address.
 func (g *Guard) keepDoor(ctx context.Context, a Bridge) Bridge {
-	if e, ok := a.(EgressBridge); ok && e.NoDoor && !e.Fresh && g.hasDoor(ctx, e) {
+	if e, ok := a.(EgressBridge); ok && e.NoDoor && !e.Fresh && g.hooked(ctx, e) && g.hasDoor(ctx, e) {
 		e.NoDoor = false
 		return e
 	}
 
 	return a
+}
+
+// hooked reports whether anything already sends a's interface to its chain.
+func (g *Guard) hooked(ctx context.Context, a Bridge) bool {
+	for _, s := range g.shares(a) {
+		for _, h := range s.hooks {
+			if g.ipt(ctx, s.table, append([]string{"-C"}, h...)...) == nil {
+				return true
+			}
+		}
+	}
+
+	return false
 }
 
 // hasDoor reports whether a's chains already let the guests reach the filter's port.
