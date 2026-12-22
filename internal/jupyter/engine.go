@@ -61,7 +61,7 @@ func New(cfg Config) *Engine {
 	}
 
 	if u, err := cfg.validate(); err == nil {
-		e.rest = &rest{base: u, token: cfg.Token, client: cfg.HTTPClient}
+		e.rest = &rest{base: u, client: cfg.HTTPClient, fixedToken: cfg.Token, runtimeFiles: cfg.RuntimeFiles}
 	}
 
 	return e
@@ -383,8 +383,8 @@ func (e *Engine) Run(ctx context.Context, req RunRequest, emit func(Event)) erro
 	// route every message to whichever execution is current, and a message arriving late from
 	// the previous cell would have somewhere to go wrong; a per-run socket closes that off.
 	var hdr http.Header
-	if r.token != "" {
-		hdr = http.Header{"Authorization": {"token " + r.token}}
+	if token := r.token(); token != "" {
+		hdr = http.Header{"Authorization": {"token " + token}}
 	}
 
 	dial := func() (*kernelSocket, error) {
