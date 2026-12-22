@@ -1821,11 +1821,11 @@ a guest's link-local address has nothing to talk to. What makes it safe to own:
   whose guard the daemon's reconcile cannot put back keeps its running VMs (killing them would be a
   second, silent failure) and is logged; no VM starts on it until the guard is whole.
 - **Checked, not rewritten, on the wake path.** Made when the bridge is made; on every wake and every
-  daemon reconcile, six `iptables -C` checks (each hook and each chain's final `DROP`) and no write
+  daemon reconcile, one `iptables -C` check for each hook and each rule, and no write
   while the guard is whole. A rule a firewall reload or `iptables -F` removed is put back on the next
-  wake or within one refresh interval, and said so in the log. A repair leaves a chain that is
-  still whole alone - flushing one that a hook still jumps to would open the bridge while it is
-  empty. (Until v0.12 a flushed rule stayed gone until the sandbox was recreated; security review
+  wake or within one refresh interval, and said so in the log. A repair never flushes a chain that
+  a hook jumps to, which would open the bridge while it is empty: it inserts the new rules above
+  the old ones and then deletes the old. (Until v0.12 a flushed rule stayed gone until the sandbox was recreated; security review
   M4.)
 
 Measured in the same helper VM, with a host listener on `0.0.0.0:18999`: the host reached

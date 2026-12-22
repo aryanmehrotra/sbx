@@ -17,7 +17,8 @@ func TestAMicroVMFilterRefusesPrivateRangesUnlessTheOperatorWidens(t *testing.T)
 
 	host := func(widen []netip.Prefix) *egress.Filter {
 		d := &daemon{egressDir: t.TempDir(), egress: map[string]*egressProxy{}, egressPort: freePort(t),
-			vmWiden: widen}
+			egressGuard: testGuard(&ipt{}, nil),
+			vmWiden:     widen}
 		d.reconcileEgress([]provider.Unit{{Sandbox: "vm", Service: "cache", EgressGateway: "127.0.0.1",
 			EgressBridge: "sbxfc0", EgressPolicy: string(body)}})
 

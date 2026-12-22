@@ -1117,9 +1117,12 @@ func (d *dockerProvider) Restore(ctx context.Context, ref, name string) error {
 	// woken after the checkpoint - by traffic, or by hand - so its checkpoint describes a
 	// past it has already moved on from; stopping it to restore would throw away whatever
 	// happened since, which is a decision for the user, not for resume.
-	if c, ok, err := d.api.inspect(ctx, ref); err != nil {
+	found, ok, err := d.api.inspect(ctx, ref)
+	if err != nil {
 		return err
-	} else if ok && (c.State == "running" || c.State == "paused") {
+	}
+
+	if c := found; ok && (c.State == "running" || c.State == "paused") {
 		return fmt.Errorf("%s is %s: it was woken after the checkpoint, so resuming would restore "+
 			"a stale memory image over live state, and docker would do nothing and report success. "+
 			"Stop it first if you want the checkpoint back: sbx sleep <sandbox>, then sbx resume", ref, c.State)
@@ -1132,6 +1135,8 @@ func (d *dockerProvider) Restore(ctx context.Context, ref, name string) error {
 	if d.isPodman() {
 		// In-place restore of the container podman froze; the name is not part of podman's
 		// model, so it is accepted for API symmetry and not passed on.
+		guardBeforeStart(found)
+
 		_, err := d.podman("container", "restore", ref)
 
 		return err

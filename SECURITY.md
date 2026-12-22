@@ -87,11 +87,10 @@ A VMM (virtual machine monitor) is the host process that runs one VM; here it is
   80 and 443 of its gateway until a daemon runs or the sandbox is removed and created again.
 - The filter is the door off the host, not a door between a sandbox and the host itself. The
   sandbox's gateway is the host, and it is on-link, so a direct connection to the gateway address,
-  or to any other address the host holds, does not pass through the filter at all. Any host service
-  bound to `0.0.0.0` answers there. A hosted filter refuses the host's loopback, link-local and
-  multicast whatever the policy says, and a host interface's own address is not in that set.
-  sbx's own ports bind to `127.0.0.1`, so the OpenSandbox API and the daemon do not answer on the
-  gateway.
+  or to any other address the host holds, does not pass through the filter at all. Where the
+  bridge is not guarded, any host service bound to `0.0.0.0` answers there. A hosted filter itself
+  dials none of the host's addresses, whatever the policy says. sbx's own ports bind to
+  `127.0.0.1`, so the OpenSandbox API and the daemon do not answer on the gateway.
 - Where docker is native on Linux, sbx closes the host to every egress bridge, that of a filtered
   service and that of an `egress: "deny"` one, with the same guard as a microVM's, minus the
   FORWARD drops that would cut an inbound published port. Chains `SBX-EG<a-b-c-d>` (the gateway's

@@ -164,8 +164,10 @@ func TestResumeChecksTheBridgeGuardFirst(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	d := dockerAgainst(t, &fakeEngine{labels: map[string]string{labelEgressDenyGateway: "198.18.4.1"}})
-	d.endpoint = dockerEndpoint{Network: "unix", Address: "/nonexistent/docker.sock"}
+	podman := "#!/bin/sh\n: > " + filepath.Join(dir, "started") + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "podman"), []byte(podman), 0o755); err != nil {
+		t.Fatal(err)
+	}
 
 	calls := 0
 	ensureStartGuard = func(string, bool) {
@@ -176,15 +178,18 @@ func TestResumeChecksTheBridgeGuardFirst(t *testing.T) {
 		calls++
 	}
 
-	if err := d.Restore(context.Background(), "sbx-x-db", "cp"); err != nil {
-		if strings.Contains(err.Error(), "checkpoint") {
-			t.Skipf("no checkpoint on this host: %v", err)
+	for _, address := range []string{"/nonexistent/docker.sock", "/nonexistent/podman.sock"} {
+		d := dockerAgainst(t, &fakeEngine{labels: map[string]string{labelEgressDenyGateway: "198.18.4.1"}})
+		d.endpoint = dockerEndpoint{Network: "unix", Address: address}
+		calls = 0
+		_ = os.Remove(filepath.Join(dir, "started"))
+
+		if err := d.Restore(context.Background(), "sbx-x-db", "cp"); err != nil {
+			t.Fatalf("%s: %v", address, err)
 		}
 
-		t.Fatal(err)
-	}
-
-	if calls != 1 {
-		t.Fatalf("guard calls %d", calls)
+		if _, err := os.Stat(filepath.Join(dir, "started")); err != nil || calls != 1 {
+			t.Fatalf("%s: guard calls %d, started: %v", address, calls, err)
+		}
 	}
 }

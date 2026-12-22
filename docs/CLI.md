@@ -214,7 +214,7 @@ because its in-VM agent cannot signal end of input: copy the file in with `sbx c
 | `SBX_FC_JAILER_BINARY` | pinned download | Use this jailer binary instead |
 | `SBX_FC_JAILER` | on | `off` runs each Firecracker process without its jailer, as root. Development only; see SECURITY.md |
 | `SBX_FC_JAILER_UID_BASE` | `900000` | Start of the uid range jailed VMMs run as |
-| `SBX_FC_FIREWALL` | `managed` | Default for `serve --fc-firewall` |
+| `SBX_FC_FIREWALL` | `managed` | Default for `serve --fc-firewall`. `sbx create` and every other sbx process that guards a bridge read it too |
 | `SBX_VM_EGRESS_ALLOW` | none | Default for `serve --vm-egress-allow` |
 | `SBX_FC_KEEP_CONSOLES` | off | Directory to copy a removed VM's console log into (for CI) |
 | `SBX_KATA_FC_RUNTIMECLASS` | `kata-fc` | RuntimeClass that Kubernetes `--isolation firecracker` asks for |
