@@ -96,7 +96,7 @@ A VMM (virtual machine monitor) is the host process that runs one VM; here it is
   FORWARD drops that would cut an inbound published port. Chains `SBX-EG<a-b-c-d>` (the gateway's
   four octets, so `198.18.5.1` is `SBX-EG198-18-5-1`) in INPUT and in mangle PREROUTING (before
   docker's DNAT) let a guest reach only replies, the other services of its own sandbox and, where
-  `sbx serve` hosts its filter, the filter port. A deny bridge has no port open. Packets on the bridge
+  `sbx serve` hosts its filter, the filter port. A deny bridge is made with no port open. Packets on the bridge
   whose source is outside its own `/24` are dropped.
 - The guard is installed when the bridge is created, before a container is on it. It is checked
   again before sbx starts an existing container (as root or with `CAP_NET_ADMIN`), and by the daemon
@@ -105,7 +105,11 @@ A VMM (virtual machine monitor) is the host process that runs one VM; here it is
   A new bridge takes no filter port from a chain an older bridge on the same address left behind:
   a port is kept only where the chain is already hooked to that bridge. So a daemon that sees a
   network replaced and no sandbox of its own on it closes the port another daemon opened there,
-  until that one's next check. The daemon removes it once the bridge is gone,
+  until that one's next check; a full flush, or a deny and a filtered service created at once, can
+  close it for as long. A port can stay open on a deny bridge where the filtered service leaves a
+  bridge the two shared, or where a new bridge takes both the name and the address of an old one
+  (docker's `br-<id>` names do not repeat; podman's can). Only the filter's port is exposed, to
+  whatever listens there. The daemon removes the chain once the bridge is gone,
   not when a container is only missing from one discovery pass, and sweeps the chains of bridges
   that no longer exist. A deny service created by an earlier sbx carries no label, so the daemon
   finds it only while it is running.
