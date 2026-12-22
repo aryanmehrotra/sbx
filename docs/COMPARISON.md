@@ -173,8 +173,8 @@ on shared hosts: the sbx microVM daemon runs as root on one host and is not a mu
 [cf-sb]: https://developers.cloudflare.com/sandbox/concepts/sandboxes/
 [compose]: https://docs.docker.com/compose/
 [compose-ports]: https://docs.docker.com/reference/compose-file/services/#ports
-[csdk-m]: https://github.com/computesdk/benchmarks/blob/master/METHODOLOGY.md
-[csdk-r]: https://github.com/computesdk/benchmarks/blob/master/results/burst_tti/latest.json
+[csdk-m]: https://github.com/computesdk/benchmarks/blob/9c6684a43ae451383457cc1dad4f093e5781f8f9/METHODOLOGY.md
+[csdk-r]: https://github.com/computesdk/benchmarks/blob/86db0e059ab3bb43918e736792b307e39793a190/results/burst_tti/latest.json
 [docker-sb]: https://www.docker.com/products/docker-sandboxes/
 [dt-gh]: https://github.com/daytonaio/daytona
 [dt-price]: https://www.daytona.io/pricing
@@ -194,7 +194,7 @@ on shared hosts: the sbx microVM daemon runs as root on one host and is not a mu
 [msb]: https://github.com/superradcompany/microsandbox
 [neon-lat]: https://neon.com/docs/connect/connection-latency
 [osb]: https://github.com/opensandbox-group/OpenSandbox
-[osb-perf]: https://github.com/opensandbox-group/OpenSandbox/blob/main/docs/architecture/fast-sandbox/performance.md
+[osb-perf]: https://github.com/opensandbox-group/OpenSandbox/blob/b770f45608c4d0d1fb14b8f75e183640bdc4f0ef/docs/architecture/fast-sandbox/performance.md
 [sablier]: https://github.com/sablierapp/sablier
 [sablier-proxy]: https://github.com/vbrandl/sablier-proxy
 [tc]: https://testcontainers.com/

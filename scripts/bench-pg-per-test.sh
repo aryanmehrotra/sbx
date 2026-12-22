@@ -39,7 +39,7 @@ cleanup() {
 trap cleanup EXIT
 
 # q PORT - the one client every contender is judged by.
-q() { PGPASSWORD=app psql -h 127.0.0.1 -p "$1" -U app -d app -tAc 'select 1' 2>/dev/null | grep -q '^1$'; }
+q() { PGPASSWORD=app psql -h 127.0.0.1 -p "$1" -U app -d app -tAc 'select 1' 2>/dev/null | grep >/dev/null '^1$'; }
 
 # The compose side gets the sbx template's health check at sbx's own pace (300 ms interval,
 # 60 s start period, internal/provider/docker_health.go), so --wait is not slowed by a default

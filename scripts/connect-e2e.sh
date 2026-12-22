@@ -176,13 +176,13 @@ case "$qs" in
 esac
 
 curl -s --max-time 5 "http://127.0.0.1:$CONNECT_PORT/v1/fleet?token=$SBX_CONNECT_TOKEN" \
-  | grep -qi "Authorization header" \
+  | grep -i >/dev/null "Authorization header" \
   && ok "and it says where the token belongs" || bad "the refusal does not explain itself"
 
 body="$(curl -s --max-time 5 -H "Authorization: Bearer $SBX_CONNECT_TOKEN" \
   "http://127.0.0.1:$CONNECT_PORT/v1/fleet")"
 
-echo "$body" | grep -q "$WORKLOAD_PORT" \
+echo "$body" | grep >/dev/null "$WORKLOAD_PORT" \
   && ok "fleet with the token names the fronted port" || bad "fleet body" "$body"
 
 echo

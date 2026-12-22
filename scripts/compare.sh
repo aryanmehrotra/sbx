@@ -70,7 +70,7 @@ preflight() {
   # port docker published.
   local net_args=(--add-host=host.docker.internal:host-gateway)
   PGHOST_ADDR=host.docker.internal
-  if [ "$(uname -s)" = Linux ] && ! docker info --format '{{.OperatingSystem}}' 2>/dev/null | grep -qi 'docker desktop'; then
+  if [ "$(uname -s)" = Linux ] && ! docker info --format '{{.OperatingSystem}}' 2>/dev/null | grep -i >/dev/null 'docker desktop'; then
     net_args=(--network host); PGHOST_ADDR=127.0.0.1
   fi
   docker run -d --name "$PGCLIENT" "${net_args[@]}" \
@@ -89,7 +89,7 @@ client_nginx() { # port
 client_postgres() { # port
   docker exec -e PGPASSWORD=app "$PGCLIENT" \
     psql -h "${PGHOST_ADDR:-host.docker.internal}" -p "$1" -U app -d app -tAc 'select 1' 2>/dev/null \
-    | grep -q '^1$'
+    | grep >/dev/null '^1$'
 }
 
 # ── steady-state overhead ───────────────────────────────────────────────────────

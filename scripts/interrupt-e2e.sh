@@ -97,7 +97,7 @@ for i in $(seq 1 "$ROUNDS"); do
   golden_intact "kill -9 sbx fork (round $i)"
 
   # If the fork came up, it must hold the golden row - never empty, never partial-but-serving.
-  if query "$fk" 'select 1' 2>/dev/null | grep -q 1; then
+  if query "$fk" 'select 1' 2>/dev/null | grep >/dev/null 1; then
     [ "$(query "$fk" 'select v from t')" = "golden" ] \
       && ok "  fork that survived the kill has correct data" \
       || bad "  fork survived with WRONG data - the bug shape" "$(query "$fk" 'select v from t')"
@@ -129,7 +129,7 @@ for i in $(seq 1 "$ROUNDS"); do
   [ -n "$killed" ] && ok "  caught and killed the copy container mid-write" \
     || echo "      (copier finished before it could be caught - copy is fast; still checked the source)"
 
-  if query "$fk" 'select 1' 2>/dev/null | grep -q 1; then
+  if query "$fk" 'select 1' 2>/dev/null | grep >/dev/null 1; then
     [ "$(query "$fk" 'select v from t')" = "golden" ] \
       && ok "  fork after a killed copier has correct data" \
       || bad "  fork after a killed copier serves WRONG/partial data" "$(query "$fk" 'select v from t')"
