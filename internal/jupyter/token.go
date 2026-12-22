@@ -67,11 +67,15 @@ func discoverToken(pattern, port string) string {
 }
 
 func readToken(path, port string) string {
-	f, err := os.Open(path)
+	f, err := openServerFile(path)
 	if err != nil {
 		return ""
 	}
 	defer func() { _ = f.Close() }()
+
+	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
+		return ""
+	}
 
 	var server struct {
 		Port  int    `json:"port"`
