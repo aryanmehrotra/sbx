@@ -31,4 +31,5 @@ At release time, Breaking and Changed become the note's "Before you upgrade", Ad
 
 ## Fixed
 
+- Code contexts no longer fail with `403` on `opensandbox/code-interpreter` v1.2.0, which makes its own Jupyter token.
 - Egress deny CIDRs now also block the same IPv4 address written as NAT64 or 6to4.

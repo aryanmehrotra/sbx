@@ -16,8 +16,10 @@ import (
 // rest is the slice of the Jupyter Server REST API the engine uses.
 type rest struct {
 	base   *url.URL
-	token  string
 	client *http.Client
+
+	fixedToken   string
+	runtimeFiles string
 }
 
 // statusError is a non-2xx answer from Jupyter.
@@ -85,8 +87,8 @@ func (r *rest) do(ctx context.Context, method, path string, in, out any) error {
 		req.Header.Set("Content-Type", "application/json")
 	}
 
-	if r.token != "" {
-		req.Header.Set("Authorization", "token "+r.token)
+	if token := r.token(); token != "" {
+		req.Header.Set("Authorization", "token "+token)
 	}
 
 	resp, err := r.client.Do(req)
