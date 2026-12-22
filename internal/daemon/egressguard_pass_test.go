@@ -262,31 +262,23 @@ func TestTheSweepRunsAfterTheInstalls(t *testing.T) {
 	}
 }
 
-// Another process that already guarded a replaced network keeps the port it opened there, though
-// this daemon sees no unit of it.
-func TestAReplacedNetworkAlreadyGuardedKeepsItsPort(t *testing.T) {
-	ifaces := map[string]string{passGW: "br-old"}
+// A chain left by an older bridge on the same address is not hooked to the new interface, and its
+// port is not carried over, even when the daemon never saw the old bridge.
+func TestAnUnhookedChainGivesADenyBridgeNoPort(t *testing.T) {
 	i := &ipt{}
-	g := testGuard(i, ifaces)
-	other := false
+	g := testGuard(i, map[string]string{passGW: "br-new"})
 	g.Run = func(ctx context.Context, args ...string) (string, error) {
-		check := slices.Contains(args, "-C")
-		if other && check && (slices.Contains(args, "--dport") || slices.Contains(args, "br-new")) {
-			return "", nil // the other process's port, and its hook on the new interface
+		if slices.Contains(args, "-C") && slices.Contains(args, "--dport") {
+			return "", nil // the old bridge's port, still in the chain
 		}
 
 		return i.run(ctx, args...)
 	}
 	d := &daemon{egressGuard: g}
-	now := time.Now()
+	runPass(d, context.Background(), denied, time.Now())
 
-	runPass(d, context.Background(), filtered, now)
-
-	ifaces[passGW], other, i.cmds = "br-new", true, nil
-
-	runPass(d, context.Background(), nil, now.Add(time.Minute))
-
-	if !slices.ContainsFunc(rulesMade(i.cmds), func(c string) bool { return strings.Contains(c, "--dport") }) {
-		t.Fatalf("the port was closed: %q", rulesMade(i.cmds))
+	made := rulesMade(i.cmds)
+	if len(made) == 0 || slices.ContainsFunc(made, func(c string) bool { return strings.Contains(c, "--dport") }) {
+		t.Fatalf("rules made %q", made)
 	}
 }
