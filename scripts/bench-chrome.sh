@@ -17,7 +17,7 @@ for i in $(seq 1 $RUNS); do
   w=0; while [ "$(docker inspect -f '{{.State.Running}}' sbx-$N-chrome)" = true ]; do sleep 1; w=$((w+1)); [ $w -gt 90 ] && continue 2; done
   if [ $((i%2)) = 1 ]; then sync; echo 3 > /proc/sys/vm/drop_caches || echo "no drop_caches"; kind=cold; else kind=warm; fi
   t0=$(measure_ms); out=$(curl -s --max-time 60 http://127.0.0.1:$CDP_PORT/json/version); t1=$(measure_ms)
-  echo "$out" | grep -q Browser || { echo "run $i $kind FAILED"; continue; }
+  echo "$out" | grep >/dev/null Browser || { echo "run $i $kind FAILED"; continue; }
   d=$((t1-t0)); echo "run $i $kind $d ms"
   [ $kind = cold ] && cold="$cold $d" || warm="$warm $d"
 done

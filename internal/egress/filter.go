@@ -196,15 +196,65 @@ func (f *Filter) Permits(host string) bool {
 	c := f.pol.Load()
 
 	if a, err := netip.ParseAddr(host); err == nil {
-		return c.allowsAddr(a) && !f.refused(a)
+		return c.allowsAddr(a) && !c.deniesEmbedded(a) && !f.refused(a)
 	}
 
 	return c.allowsName(host)
 }
 
-// refused reports an address Refuse keeps out. The policy is not consulted: see Refuse.
+// refused reports an address the filter keeps out whatever the policy says: see Refuse.
+//
+// An address with a zone ([fd00:ec2::254%25eth0]) is refused outright. netip.Prefix.Contains is
+// false for every zoned address, so a zone would walk past Refuse, the private ranges and the
+// policy's deny CIDRs, while the kernel still dials the address. A zone only means something for
+// a link of the machine the filter runs on, which is nothing a sandbox may name.
+//
+// An IPv6 address that carries an IPv4 one (embeddedV4) is also judged as that IPv4 address: a
+// NAT64 or 6to4 gateway turns it into the IPv4 destination, private or not.
 func (f *Filter) refused(a netip.Addr) bool {
-	return f.Refuse != nil && f.Refuse(a.Unmap())
+	if a.Zone() != "" {
+		return true
+	}
+
+	if f.Refuse == nil {
+		return false
+	}
+
+	a = a.Unmap()
+
+	if v4, ok := embeddedV4(a); ok && f.Refuse(v4) {
+		return true
+	}
+
+	return f.Refuse(a)
+}
+
+var (
+	nat64Prefix = netip.MustParsePrefix("64:ff9b::/96") // RFC 6052, the well-known prefix
+	sixToFour   = netip.MustParsePrefix("2002::/16")    // RFC 3056
+)
+
+// embeddedV4 is the IPv4 address a NAT64 or 6to4 address stands for.
+func embeddedV4(a netip.Addr) (netip.Addr, bool) {
+	b := a.As16()
+
+	switch {
+	case nat64Prefix.Contains(a):
+		return netip.AddrFrom4([4]byte(b[12:16])), true
+	case sixToFour.Contains(a):
+		return netip.AddrFrom4([4]byte(b[2:6])), true
+	}
+
+	return netip.Addr{}, false
+}
+
+// deniesEmbedded reports whether a deny CIDR covers the IPv4 address a stands for (embeddedV4): the
+// gateway dials that address, whatever the form it was named in. Deny only: an IPv4 allow rule
+// does not open the IPv6 form, and a default of deny does not shut an IPv6 one that is allowed.
+func (c *compiled) deniesEmbedded(a netip.Addr) bool {
+	v4, ok := embeddedV4(a.Unmap())
+
+	return ok && contains(c.deny, v4)
 }
 
 // errDenied is a destination the policy refuses, as opposed to one that could not be reached.
@@ -262,7 +312,7 @@ func (f *Filter) admit(ctx context.Context, host string) ([]netip.Addr, error) {
 			return nil, &errDenied{why: host + closedOff, door: true}
 		}
 
-		if !c.allowsAddr(a) {
+		if !c.allowsAddr(a) || c.deniesEmbedded(a) {
 			return nil, &errDenied{why: host}
 		}
 
@@ -285,7 +335,7 @@ func (f *Filter) admit(ctx context.Context, host string) ([]netip.Addr, error) {
 			return nil, &errDenied{why: fmt.Sprintf("%s resolves to %s%s", host, a, closedOff), door: true}
 		}
 
-		if c.deniesResolved(a) {
+		if c.deniesResolved(a) || c.deniesEmbedded(a) {
 			return nil, &errDenied{why: fmt.Sprintf("%s resolves to %s, which the policy denies", host, a)}
 		}
 	}

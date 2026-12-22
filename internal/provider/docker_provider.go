@@ -372,21 +372,29 @@ func (d *dockerProvider) Create(_ context.Context, sandbox string, slot, _ int, 
 	// get a route out anyway must not start, which is the same call `egress: "deny"` on
 	// kubernetes and `--isolation gvisor|kata` already make. A filtered service is exempt
 	// because its filter, not the bridge, is what denies.
+	var denyGW string // the gateway of a bridge this service is denied egress on, with no filter
+
 	if svc.Egress == spec.EgressDeny && !svc.Filtered() {
-		if gw, err := d.egressGateway(sandbox); err == nil {
-			if routed := bindGateway(gw); routed != nil {
-				return fmt.Errorf("service %q declares egress deny, which this machine's docker "+
-					"cannot enforce: the bridge's gateway %s is not an address it holds (%v), so "+
-					"docker's bridges live inside a VM and that VM routes them out whatever "+
-					"masquerade says. sbx will not report a service denied egress while it has a "+
-					"route out. Use `egress_policy` or `egress_allow` for traffic that honours "+
-					"HTTP_PROXY, which is what the sandbox is given and what the filter then "+
-					"decides per request - a client here that goes around the proxy still has the "+
-					"VM's route out. For a denial at the route, run on a host whose docker is "+
-					"native",
-					service, gw, routed)
-			}
+		if denyGW, err = d.egressGateway(sandbox); err != nil {
+			return err
 		}
+
+		if routed := bindGateway(denyGW); routed != nil {
+			return fmt.Errorf("service %q declares egress deny, which this machine's docker "+
+				"cannot enforce: the bridge's gateway %s is not an address it holds (%v), so "+
+				"docker's bridges live inside a VM and that VM routes them out whatever "+
+				"masquerade says. sbx will not report a service denied egress while it has a "+
+				"route out. Use `egress_policy` or `egress_allow` for traffic that honours "+
+				"HTTP_PROXY, which is what the sandbox is given and what the filter then "+
+				"decides per request - a client here that goes around the proxy still has the "+
+				"VM's route out. For a denial at the route, run on a host whose docker is "+
+				"native",
+				service, denyGW, routed)
+		}
+
+		// Denied egress is not denied the host: the bridge's gateway is an address of it. No
+		// filter, so the guard opens no port at all.
+		createGuard(denyGW, false, madeNetwork)
 	}
 
 	// The filter is ensured before asking whether the service exists, so that `sbx create` run
@@ -420,7 +428,12 @@ func (d *dockerProvider) Create(_ context.Context, sandbox string, slot, _ int, 
 		// cannot, the same filter runs as a container on the bridge instead, which is on the
 		// right side of the VM boundary by construction. Either way the workload has no route
 		// out of its own, so the proxy is the only door.
-		if hosted = bindable(gw); hosted != nil {
+		//
+		// Where it does, the host is closed to the bridge's guests now, before a container is
+		// on it (guardEgressBridge); the daemon re-checks it on every pass.
+		if hosted = bindable(gw); hosted == nil {
+			createGuard(gw, true, madeNetwork)
+		} else {
 			fs, err := d.ensureFilterContainer(sandbox, svc.DeclaredPolicy(),
 				egress.PortGrantsFromAllowList(svc.EgressAllow))
 
@@ -562,6 +575,11 @@ func (d *dockerProvider) Create(_ context.Context, sandbox string, slot, _ int, 
 		if stat != "" {
 			args = append(args, "--label", labelEgressStat+"="+stat)
 		}
+	}
+
+	// What lets the daemon repair and release the guard of a bridge that has no filter.
+	if denyGW != "" {
+		args = append(args, "--label", labelEgressDenyGateway+"="+denyGW)
 	}
 
 	if svc.Egress == spec.EgressDeny || svc.Filtered() {
@@ -869,9 +887,12 @@ func pairLabel(wake, backing []string) string {
 }
 
 func (d *dockerProvider) Start(ctx context.Context, ref string) error {
-	if err := d.checkHostBinds(ctx, ref); err != nil {
+	c, err := d.checkHostBinds(ctx, ref)
+	if err != nil {
 		return err
 	}
+
+	guardBeforeStart(ctx, c)
 
 	return d.api.start(ctx, ref)
 }
@@ -1096,9 +1117,12 @@ func (d *dockerProvider) Restore(ctx context.Context, ref, name string) error {
 	// woken after the checkpoint - by traffic, or by hand - so its checkpoint describes a
 	// past it has already moved on from; stopping it to restore would throw away whatever
 	// happened since, which is a decision for the user, not for resume.
-	if c, ok, err := d.api.inspect(ctx, ref); err != nil {
+	found, ok, err := d.api.inspect(ctx, ref)
+	if err != nil {
 		return err
-	} else if ok && (c.State == "running" || c.State == "paused") {
+	}
+
+	if c := found; ok && (c.State == "running" || c.State == "paused") {
 		return fmt.Errorf("%s is %s: it was woken after the checkpoint, so resuming would restore "+
 			"a stale memory image over live state, and docker would do nothing and report success. "+
 			"Stop it first if you want the checkpoint back: sbx sleep <sandbox>, then sbx resume", ref, c.State)
@@ -1111,6 +1135,8 @@ func (d *dockerProvider) Restore(ctx context.Context, ref, name string) error {
 	if d.isPodman() {
 		// In-place restore of the container podman froze; the name is not part of podman's
 		// model, so it is accepted for API symmetry and not passed on.
+		guardBeforeStart(ctx, found)
+
 		_, err := d.podman("container", "restore", ref)
 
 		return err
@@ -1119,11 +1145,14 @@ func (d *dockerProvider) Restore(ctx context.Context, ref, name string) error {
 	// A restore is a start that seeds the container from the CRIU image instead of its
 	// entrypoint. The container has to exist and be stopped, which is exactly the state a
 	// non-leave-running Checkpoint left it in.
-	if err := d.checkHostBinds(ctx, ref); err != nil {
+	c, err := d.checkHostBinds(ctx, ref)
+	if err != nil {
 		return err
 	}
 
-	_, err := d.docker("start", "--checkpoint", name, ref)
+	guardBeforeStart(ctx, c)
+
+	_, err = d.docker("start", "--checkpoint", name, ref)
 
 	return err
 }
@@ -1556,6 +1585,7 @@ func unitOf(c container) (Unit, bool) {
 	}
 
 	u.EgressPolicy = c.Labels[labelEgressPolicy]
+	u.EgressDenyGateway = denyGateway(c, u.Sandbox)
 	u.OSB = c.Labels[labelOSB]
 	u.Isolation = Isolation(c.Labels[labelIsolation])
 
@@ -1863,6 +1893,35 @@ func bindGateway(gw string) error {
 	}
 
 	return probe.Close()
+}
+
+// denyGateway is the gateway of the egress bridge c is denied on with no filter: its label, or for
+// a container made before there was one, the gateway docker reports for the sandbox's egress
+// network (a running container only; a stopped one reports none, and has no guests).
+func denyGateway(c container, sandbox string) string {
+	if c.Labels[labelEgressGateway] != "" {
+		return ""
+	}
+
+	if gw := c.Labels[labelEgressDenyGateway]; gw != "" {
+		return gw
+	}
+
+	return c.NetworkSettings.Networks[egressNetwork(sandbox)].Gateway
+}
+
+// guardBeforeStart puts the egress bridge's guard back before c runs again (ensureStartGuard). A
+// filter in a container needs none: the bridge is inside docker's VM.
+func guardBeforeStart(ctx context.Context, c container) {
+	ctx, cancel := context.WithTimeout(ctx, startGuardTimeout)
+	defer cancel()
+
+	switch {
+	case c.Labels[labelEgressGateway] != "" && c.Labels[labelEgressStat] == "":
+		ensureStartGuard(ctx, c.Labels[labelEgressGateway], true)
+	case c.Labels[labelEgressGateway] == "" && c.Labels[labelEgressDenyGateway] != "":
+		ensureStartGuard(ctx, c.Labels[labelEgressDenyGateway], false)
+	}
 }
 
 // UnitOf implements UnitGetter with one inspect of the service's container. A container that

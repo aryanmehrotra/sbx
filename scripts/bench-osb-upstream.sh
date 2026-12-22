@@ -119,7 +119,7 @@ idle_mem() {
   for c in $(seq 1 "$IDLE_N"); do
     curl -s -m120 -H "OPEN-SANDBOX-API-KEY: $key" -H 'Content-Type: application/json' \
       -d "{\"image\":{\"uri\":\"$IMAGE\"},\"entrypoint\":[\"tail\",\"-f\",\"/dev/null\"],\"timeout\":3600,\"resourceLimits\":{\"cpu\":\"1\",\"memory\":\"2Gi\"},\"metadata\":{\"bench\":\"idle\"}}" \
-      "$url/v1/sandboxes" | grep -q '"id"' || echo "$name: create $c failed"
+      "$url/v1/sandboxes" | grep >/dev/null '"id"' || echo "$name: create $c failed"
   done
   sleep 60
   after=$(docker ps -q --no-trunc | sort)

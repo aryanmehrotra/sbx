@@ -14,7 +14,6 @@ import (
 
 	"github.com/aryanmehrotra/sbx/internal/credvault"
 	"github.com/aryanmehrotra/sbx/internal/egress"
-	"github.com/aryanmehrotra/sbx/internal/fc"
 	"github.com/aryanmehrotra/sbx/internal/logs"
 	"github.com/aryanmehrotra/sbx/internal/provider"
 )
@@ -176,8 +175,27 @@ func (d *daemon) reconcileEgress(found []provider.Unit) {
 			ports: egress.PortGrantsFromAllowList(allow)}
 	}
 
+	// Guard work shells out to iptables, so it is queued here and run after the lock is released
+	// (deferred before the lock, so it runs after the unlock): the wake path takes the same lock.
+	var guardOps []func(context.Context)
+
+	defer func() {
+		// One deadline for the whole pass, so a stuck xtables lock costs one wait, not one
+		// per bridge.
+		ctx, cancel := context.WithTimeout(context.Background(), egressGuardTimeout)
+		defer cancel()
+
+		for _, op := range guardOps {
+			op(ctx)
+		}
+	}()
+
 	d.mu.Lock()
 	defer d.mu.Unlock()
+
+	// The guards are tracked apart from the filters: a filter goes when its sandbox is missing
+	// from one discovery pass, or is renamed, and the guard must stay while the bridge is up.
+	guardOps = d.planEgressGuards(found, time.Now())
 
 	for gw, p := range d.egress {
 		want, ok := next[gw]
@@ -207,6 +225,7 @@ func (d *daemon) reconcileEgress(found []provider.Unit) {
 				logs.Default.Info(p.sandbox, "", "egress policy now %s (%s)", want.policy.Mode(), want.policy.Hash())
 			}
 		}
+
 	}
 
 	// Start the ones that should be running and are not.
@@ -254,23 +273,53 @@ func (d *daemon) reconcileEgress(found []provider.Unit) {
 		// Any filter hosted here is on the host, so its loopback and link-local (cloud metadata)
 		// are the host's: refused whatever the sandbox's own policy allows, because that policy is
 		// written by the sandbox's caller and the filter dials as this daemon.
-		filter.Refuse = egress.HostLocal
-		if want.bridge != "" {
-			filter.Refuse = egress.VMRefuse(fc.Plan, d.vmWiden)
-		}
+		//
+		// A docker sandbox's filter gets the microVM's rule too, with its own block as the plan:
+		// private ranges and every subnet this host is on (its VPC, docker0) are refused unless the
+		// operator widens them. Measured 2026-12-21 (sbx v0.18.0, docker 29, Ubuntu 22.04): with
+		// only HostLocal, an allowed name that resolved to the VM's own private address
+		// (172-31-0-123.sslip.io under an allowed *.sslip.io) was dialled and answered.
+		filter.Refuse = hostedRefuse(d.vmWiden)
 
 		// Served through the vault's interception rather than the filter directly: a CONNECT to a
 		// destination a binding covers is terminated here so the request inside it can be read and
 		// have its credentials added, and every other request - which is all of them on a sandbox
 		// with no vault - goes to the filter untouched. The termination cannot live in the filter
 		// itself, because that package is compiled into the container filter and must hold no key.
-		srv := &http.Server{Handler: credvault.Intercept(filter, vault)}
+		//
+		// Outermost is who may ask at all (onlyFromBridge): the filter listens on a host address,
+		// which another sandbox or a docker0 container can reach, and would otherwise be served
+		// with this sandbox's allow-list and credentials.
+		srv := &http.Server{Handler: onlyFromBridge(gw, want.sandbox, credvault.Intercept(filter, vault))}
 		go func() { _ = srv.Serve(ln) }()
 
 		d.egress[gw] = &egressProxy{sandbox: want.sandbox, ln: ln, filter: filter, vault: vault,
 			declared: want.declared, savedAt: want.savedAt}
 		logs.Default.Info(want.sandbox, "", "egress filter on %s: %s (%s)", addr, want.policy.Mode(), want.policy.Hash())
 	}
+}
+
+// onlyFromBridge serves next only to clients inside the /24 of the bridge whose gateway is gw -
+// docker's egress networks and a microVM's bridge are both that size. Anything else, another
+// sandbox's bridge or a docker0 container, is refused before a policy or a credential is looked
+// at. A source address on the bridge cannot be forged from elsewhere and complete a handshake.
+func onlyFromBridge(gw, sandbox string, next http.Handler) http.Handler {
+	var subnet netip.Prefix
+	if a, err := netip.ParseAddr(gw); err == nil && a.Is4() {
+		subnet = netip.PrefixFrom(a, 24).Masked()
+	}
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		client, err := netip.ParseAddrPort(r.RemoteAddr)
+		if err != nil || !subnet.Contains(client.Addr().Unmap()) {
+			logs.Default.Debug(sandbox, "", "egress filter on %s refused a client outside its bridge: %s", gw, r.RemoteAddr)
+			http.Error(w, "sbx egress: this filter serves only its own sandbox", http.StatusForbidden)
+
+			return
+		}
+
+		next.ServeHTTP(w, r)
+	})
 }
 
 // watchEgress applies a live policy written by another process - `sbx egress` - to the filters

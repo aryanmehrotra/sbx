@@ -87,14 +87,58 @@ A VMM (virtual machine monitor) is the host process that runs one VM; here it is
   80 and 443 of its gateway until a daemon runs or the sandbox is removed and created again.
 - The filter is the door off the host, not a door between a sandbox and the host itself. The
   sandbox's gateway is the host, and it is on-link, so a direct connection to the gateway address,
-  or to any other address the host holds, does not pass through the filter at all. Any host service
-  bound to `0.0.0.0` answers there. A hosted filter refuses the host's loopback, link-local and
-  multicast whatever the policy says, and a host interface's own address is not in that set.
-  sbx's own ports bind to `127.0.0.1`, so the OpenSandbox API and the daemon do not answer on the
-  gateway. On docker sbx writes no firewall rule, so the host's INPUT chain is the only thing that
-  decides this and it is yours to close: bind sensitive services to a real interface rather than
-  `0.0.0.0`, or add an INPUT rule for the sandbox's bridge. On firecracker sbx closes it per bridge
-  itself, with the host guard below.
+  or to any other address the host holds, does not pass through the filter at all. Where the
+  bridge is not guarded, any host service bound to `0.0.0.0` answers there. A hosted filter itself
+  dials none of the host's addresses, whatever the policy says. sbx's own ports bind to
+  `127.0.0.1`, so the OpenSandbox API and the daemon do not answer on the gateway.
+- Where docker is native on Linux, sbx closes the host to every egress bridge, that of a filtered
+  service and that of an `egress: "deny"` one, with the same guard as a microVM's, minus the
+  FORWARD drops that would cut an inbound published port. Chains `SBX-EG<a-b-c-d>` (the gateway's
+  four octets, so `198.18.5.1` is `SBX-EG198-18-5-1`) in INPUT and in mangle PREROUTING (before
+  docker's DNAT) let a guest reach only replies, the other services of its own sandbox and, where
+  `sbx serve` hosts its filter, the filter port. A deny bridge is made with no port open. Packets on the bridge
+  whose source is outside its own `/24` are dropped.
+- The guard is installed when the bridge is created, before a container is on it. It is checked
+  again before sbx starts an existing container (as root or with `CAP_NET_ADMIN`), and by the daemon
+  every 30 s, which also retries a failed install and rewrites a chain whose rules are missing,
+  extra or out of order. The check before a start is for docker only: do not rely on it with podman.
+  A new bridge takes no filter port from a chain an older bridge on the same address left behind:
+  a port is kept only where the chain is already hooked to that bridge. So a daemon that sees a
+  network replaced and no sandbox of its own on it closes the port another daemon opened there,
+  until that one's next check; a full flush, or a deny and a filtered service created at once, can
+  close it for as long. A port can stay open on a deny bridge where the filtered service leaves a
+  bridge the two shared, or where a new bridge takes both the name and the address of an old one
+  (docker's `br-<id>` names do not repeat; podman's can). Only the filter's port is exposed, to
+  whatever listens there. The daemon removes the chain once the bridge is gone,
+  not when a container is only missing from one discovery pass, and sweeps the chains of bridges
+  that no longer exist. A deny service created by an earlier sbx carries no label, so the daemon
+  finds it only while it is running.
+- IPv6 is switched off on the bridge (`net.ipv6.conf.<bridge>.disable_ipv6=1`) and switched off
+  again by the daemon if something turns it back on. Where that cannot be done, a warning says so,
+  and a host service bound to `[::]` answers a guest on its `fe80::` address.
+- The guard warns and does not refuse. Where iptables is missing or a rule is refused, the host
+  stays open. A sandbox created by a non-root user of the docker group is unguarded until a root
+  `sbx serve` installs it. Check both `iptables -S` and `iptables -t mangle -S` for the `SBX-EG` chain
+  before trusting it.
+- A connection already open when the guard is installed survives it (replies and established
+  connections are let through). Recreate a sandbox that was running unguarded.
+- A container on an egress bridge can still use docker's embedded DNS (`127.0.0.11`), which may
+  forward a lookup upstream through the host. Neither the guard nor the filter covers names.
+- `SBX_FC_FIREWALL=unmanaged` turns the guard off and makes the host yours to close. Set it for
+  every sbx process, `sbx create` as well as `sbx serve`: each reads its own environment. It removes
+  nothing; delete chains that already exist by hand
+  ([TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md#a-filtered-or-deny-sandbox-cannot-reach-a-service-on-the-host)).
+  Any other value than `managed` or `unmanaged` is warned about and treated as `managed`. Where the
+  filter is a container, sbx writes no rule and INPUT is yours to close.
+- A filter the daemon hosts serves only clients inside its own bridge's `/24`. It also refuses
+  private ranges (RFC 1918, CGNAT, ULA), `168.63.129.16`, `192.0.0.0/24`, the local NAT64 prefix
+  `64:ff9b:1::/48`, a NAT64 or 6to4 address whose embedded IPv4 is refused, every subnet a host
+  interface is on, sbx's docker block `198.18.0.0/15` and the microVMs' `10.231.0.0/16`. An allowed
+  name that resolves to such an address is refused at dial time. Only the operator opens a private
+  range, with `sbx serve --vm-egress-allow <CIDR,...>`; that never opens the host's own addresses
+  or those two blocks.
+- Every filter, hosted or container, refuses an IPv6 address literal that carries a zone, and
+  applies a policy's deny CIDRs to the IPv4 address inside a NAT64 or 6to4 one.
 - The filter's control port (`sbx-egress:20998`) is reachable from the workload, so every path
   on it, the activity reading included, needs the per-filter token the daemon holds.
 - A spec is executable: it names images, commands (`health`, `init`) and host files to mount.
@@ -113,9 +157,10 @@ Network:
   route off the host.
 - A filtered sandbox reaches the internet only through the egress filter on
   `10.231.<slot>.1:20999`.
-- The filter refuses the host's addresses and loopback, other sandboxes' guests, private ranges
-  (RFC 1918, CGNAT, ULA) and neighbours on a host interface's subnet. No sandbox policy can open
-  them. Only the operator can open private ranges, with `sbx serve --vm-egress-allow <CIDR,...>`.
+- The filter serves only clients on its own bridge's `/24`. It refuses the host's addresses and
+  loopback, other sandboxes' guests, private ranges (RFC 1918, CGNAT, ULA) and neighbours on a host
+  interface's subnet. No sandbox policy can open them. Only the operator can open private ranges,
+  with `sbx serve --vm-egress-allow <CIDR,...>`.
 - The host guard closes the host to a guest except for the filter port. Per bridge it adds an
   INPUT chain `SBX-FC<slot>`, a mangle PREROUTING drop before docker's DNAT (so published ports and
   NodePorts are closed too), mangle FORWARD drops, and IPv6 off on the bridge.

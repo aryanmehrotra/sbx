@@ -38,6 +38,9 @@ type Config struct {
 	BaseURL string
 	// Token is sent as "Authorization: token <Token>" on REST calls and the kernel websocket.
 	Token string
+	// RuntimeFiles is a glob of Jupyter server files to read the token from when Token is
+	// empty. It applies only to a loopback BaseURL.
+	RuntimeFiles string
 	// HTTPClient is used for REST calls. Nil means a client with a 30s timeout: starting a kernel
 	// is the slowest call and takes seconds, not minutes.
 	HTTPClient *http.Client
@@ -58,6 +61,8 @@ func ConfigFromEnv() Config {
 	cfg := Config{
 		BaseURL: strings.TrimSpace(os.Getenv(EnvHost)),
 		Token:   os.Getenv(EnvToken),
+
+		RuntimeFiles: defaultRuntimeFiles,
 	}
 
 	if cfg.BaseURL == "" {

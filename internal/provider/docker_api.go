@@ -137,6 +137,13 @@ type container struct {
 	// Ports is what docker publishes for a running container: which port inside it each host
 	// port reaches. Empty for a stopped one.
 	Ports []containerPort `json:"Ports"`
+
+	// NetworkSettings is each network a container is on; the gateway is empty for a stopped one.
+	NetworkSettings struct {
+		Networks map[string]struct {
+			Gateway string `json:"Gateway"`
+		} `json:"Networks"`
+	} `json:"NetworkSettings"`
 }
 
 // containerPort is one entry of /containers/json's Ports.

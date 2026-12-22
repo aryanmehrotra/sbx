@@ -294,8 +294,10 @@ A sandbox's `egress` field is enforced by a component, `internal/egress`.
   "allow"` uses the same proxy with an open default, so it carries HTTP and HTTPS only.
 - `sbx egress` swaps the policy in place without cutting open tunnels.
 - A permitted request counts as activity, so an agent that only calls an API stays awake.
-- A microVM's filter refuses private ranges and host subnets unless `--vm-egress-allow` names
-  them. `egress: "deny"` is refused up front wherever it cannot be enforced: on kubernetes, whose
+- Every filter the daemon hosts (a microVM's, and docker's on Linux) refuses private ranges and
+  host subnets unless `--vm-egress-allow` names them. On native docker the host is also guarded from
+  every egress bridge (`fc.EgressBridge`): only replies reach it, plus the filter port where the
+  daemon hosts the filter. `egress: "deny"` is refused up front wherever it cannot be enforced: on kubernetes, whose
   answer is a NetworkPolicy only some CNIs apply, and on a docker engine whose bridges are inside
   a VM that routes them out.
 

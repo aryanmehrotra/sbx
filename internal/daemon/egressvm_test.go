@@ -43,6 +43,7 @@ func TestAMicroVMFilterIsHostedAndRefusesTheHostBehindIt(t *testing.T) {
 
 	port := freePort(t)
 	d := &daemon{egressDir: t.TempDir(), egress: map[string]*egressProxy{}, egressPort: port,
+		egressGuard: testGuard(&ipt{}, nil),
 		provider: &filterProvider{f: provider.EgressFilter{Sandbox: "vm", Gateway: "127.0.0.1",
 			Services: []string{"cache"}, Declared: open}}}
 
@@ -69,12 +70,14 @@ func TestAMicroVMFilterIsHostedAndRefusesTheHostBehindIt(t *testing.T) {
 	}
 
 	// A docker bridge's filter hosted here is on the host too: its loopback is the host's, and no
-	// rule in the sandbox's policy opens it. The host's other addresses and the VM plan are not
-	// refused - a container can reach its own gateway directly, so that is no new door.
+	// rule in the sandbox's policy opens it. It refuses private ranges as the microVM filter does:
+	// the host guard (EgressBridge) closes the direct path to the gateway's other ports, so the
+	// filter must not reopen it by dialling a private address an allowed name resolves to.
 	dock := vmUnit
 	dock.Sandbox, dock.EgressBridge = "ctr", ""
 
-	d2 := &daemon{egressDir: t.TempDir(), egress: map[string]*egressProxy{}, egressPort: freePort(t)}
+	d2 := &daemon{egressDir: t.TempDir(), egress: map[string]*egressProxy{}, egressPort: freePort(t),
+		egressGuard: testGuard(&ipt{}, nil)}
 	d2.reconcileEgress([]provider.Unit{dock})
 
 	px2 := d2.egress["127.0.0.1"]
@@ -96,8 +99,8 @@ func TestAMicroVMFilterIsHostedAndRefusesTheHostBehindIt(t *testing.T) {
 		}
 	}
 
-	if !px2.filter.Permits("10.231.0.1") {
-		t.Fatal("docker's hosted filter took on the microVM refusal")
+	if px2.filter.Permits("10.231.0.1") || px2.filter.Permits("172.31.0.123") {
+		t.Fatal("docker's hosted filter dials a private address")
 	}
 
 	if err := px.filter.SetPolicy(open); err != nil {

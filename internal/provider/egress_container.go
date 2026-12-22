@@ -370,6 +370,11 @@ const (
 	egressSubnetTries = 8
 )
 
+// EgressBlock is egressSubnetBlock parsed: the plan a hosted filter refuses besides private
+// ranges, so a guest cannot reach another sandbox's gateway through its own filter, and the only
+// range the host guard writes rules for (fc.Guard.EgressBridgeFor).
+var EgressBlock = netip.MustParsePrefix(egressSubnetBlock)
+
 // egressSubnet is the subnet sbx asks for when it creates a sandbox's no-NAT bridge: a slice of
 // egressSubnetBlock picked by the sandbox's name, so the same sandbox asks for the same one every
 // time and two sandboxes are unlikely to want the same. try steps to the next slice when that one

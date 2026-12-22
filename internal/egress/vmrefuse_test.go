@@ -12,7 +12,7 @@ import (
 func TestAVMFilterRefusesPrivateRangesAndHostSubnetsUnlessTheOperatorWidens(t *testing.T) {
 	addrs := fakeAddrs("192.168.5.15", "172.17.0.1", "203.0.113.7") // fakeAddrs gives each a /24
 
-	refuse := vmRefuse(addrs, vmPlan, nil)
+	refuse := vmRefuse(addrs, nil, vmPlan)
 	for s, want := range map[string]bool{
 		"10.0.0.5":        true, // a VPC neighbour
 		"172.17.0.3":      true, // a docker container
@@ -34,8 +34,8 @@ func TestAVMFilterRefusesPrivateRangesAndHostSubnetsUnlessTheOperatorWidens(t *t
 	}
 
 	// The operator may open a private range - but never the host itself, its loopback or the plan.
-	widened := vmRefuse(addrs, vmPlan, []netip.Prefix{netip.MustParsePrefix("172.16.0.0/12"),
-		netip.MustParsePrefix("0.0.0.0/0")})
+	widened := vmRefuse(addrs, []netip.Prefix{netip.MustParsePrefix("172.16.0.0/12"),
+		netip.MustParsePrefix("0.0.0.0/0")}, vmPlan)
 	for s, want := range map[string]bool{
 		"172.17.0.3": false,
 		"10.0.0.5":   false,

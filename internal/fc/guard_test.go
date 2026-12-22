@@ -3,9 +3,12 @@ package fc
 import (
 	"context"
 	"errors"
+	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -46,6 +49,29 @@ func (f *fakeTables) run(_ context.Context, args ...string) (string, error) {
 	table := ""
 	if args[0] == "-t" {
 		table, args = args[1]+"/", args[2:]
+	}
+
+	if args[0] == "-S" { // -S [chain]: what an inspection of the table prints
+		var b strings.Builder
+
+		for _, name := range slices.Sorted(maps.Keys(f.chains)) {
+			inTable := strings.HasPrefix(name, table) && (table != "" || !strings.Contains(name, "/"))
+			c := strings.TrimPrefix(name, table)
+
+			if !inTable || (len(args) > 1 && c != args[1]) {
+				continue
+			}
+
+			if strings.HasPrefix(c, "SBX-") {
+				b.WriteString("-N " + c + "\n")
+			}
+
+			for _, r := range f.chains[name] {
+				b.WriteString("-A " + c + " " + asPrinted(r) + "\n")
+			}
+		}
+
+		return b.String(), nil
 	}
 
 	if args[0] == "-n" { // -n -L chain
@@ -94,14 +120,23 @@ func (f *fakeTables) run(_ context.Context, args ...string) (string, error) {
 	case "-A":
 		f.chains[chain] = append(rules, rule)
 	case "-I": // -I INPUT 1 <rule>
-		f.chains[chain] = append([]string{strings.Join(args[3:], " ")}, rules...)
+		at, err := strconv.Atoi(args[2])
+		if err != nil || at < 1 || at > len(rules)+1 {
+			return "", missing
+		}
+
+		f.chains[chain] = slices.Insert(slices.Clone(rules), at-1, strings.Join(args[3:], " "))
 	case "-C":
 		if !slices.Contains(rules, rule) {
 			return "", missing
 		}
 	case "-D":
 		i := slices.Index(rules, rule)
-		if i < 0 {
+		if n, err := strconv.Atoi(rule); err == nil { // -D chain <position>
+			i = n - 1
+		}
+
+		if i < 0 || i >= len(rules) {
 			return "", missing
 		}
 
@@ -109,6 +144,24 @@ func (f *fakeTables) run(_ context.Context, args ...string) (string, error) {
 	}
 
 	return "", nil
+}
+
+// asPrinted is a rule as "iptables -S" renders it: addresses with their length before the
+// protocol, "-m tcp" spelled out, and the conntrack states in iptables' own order.
+func asPrinted(r string) string {
+	f := strings.Fields(r)
+
+	for i := 0; i+1 < len(f); i++ {
+		if (f[i] == "-s" || f[i] == "-d") && !strings.Contains(f[i+1], "/") {
+			f[i+1] += "/32"
+		}
+	}
+
+	if len(f) > 3 && f[0] == "-p" && f[2] == "-d" {
+		f = slices.Concat(f[2:4], f[:2], []string{"-m", "tcp"}, f[4:])
+	}
+
+	return strings.Replace(strings.Join(f, " "), "ESTABLISHED,RELATED", "RELATED,ESTABLISHED", 1)
 }
 
 // noIPv6Root is a /proc/sys with no net/ipv6: a kernel without IPv6, so the fake guard's IPv6 half
@@ -119,6 +172,9 @@ const noIPv6Root = "/nonexistent/sbx-test-proc-sys"
 func (f *fakeTables) guard() *Guard {
 	return &Guard{Run: f.run, Port: 20999, ProcSys: noIPv6Root, Sysctl: func(string, string) error { return nil }}
 }
+
+// noInterface is a host on which no interface holds the gateway.
+func noInterface(gw string) (string, error) { return "", fmt.Errorf("%w %s", ErrNoInterface, gw) }
 
 var guarded = []string{
 	"-m conntrack --ctstate ESTABLISHED,RELATED -j RETURN",
@@ -282,13 +338,13 @@ func TestABridgeIsGuardedBeforeItIsUpAndReleasedWithIt(t *testing.T) {
 		t.Fatalf("guard (%d), ipv6 off (%d) and bridge up (%d) out of order:\n%s", jump, v6, up, strings.Join(order, "\n"))
 	}
 
-	// A second VM on the bridge costs checks, never a write: six `-C`s while the guard is whole.
+	// A second VM on the bridge costs checks, never a write: one `-C` a rule and a hook, and one listing a chain.
 	before := len(tables.cmds)
 	if err := n.EnsureTap(context.Background(), Addr{Slot: 5, Index: 1}); err != nil {
 		t.Fatal(err)
 	}
 
-	if w := writes(tables.cmds[before:]); len(w) > 0 || len(tables.cmds)-before > 6 {
+	if w := writes(tables.cmds[before:]); len(w) > 0 || len(tables.cmds)-before > 12 {
 		t.Fatalf("EnsureTap on an existing bridge ran %q", tables.cmds[before:])
 	}
 

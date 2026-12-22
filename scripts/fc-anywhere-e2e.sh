@@ -45,7 +45,7 @@ case "$backend" in
   *) echo "fc-anywhere-e2e: this Mac cannot run the helper VM:" >&2; "$SBX" fc backend >&2; exit 1 ;;
 esac
 
-if ! "$SBX" fc vm status | grep -q ': absent$'; then
+if ! "$SBX" fc vm status | grep >/dev/null ': absent$'; then
   echo "fc-anywhere-e2e: $SBX_FC_VM_NAME already exists; this script only deletes a VM it created." >&2
   echo "  remove it first: SBX_FC_VM_NAME=$SBX_FC_VM_NAME $SBX fc vm rm --yes" >&2
   exit 1
@@ -60,10 +60,10 @@ cleanup() {
   [ -n "$front_pid" ] && kill "$front_pid" 2>/dev/null && wait "$front_pid" 2>/dev/null
   # Only against a running VM: a redirected command starts the helper VM on demand, which from
   # here would recreate the thing this is about to delete.
-  if "$SBX" fc vm status | grep -q ': running'; then "$SBX" rm "$NAME" >/dev/null 2>&1 || true; fi
+  if "$SBX" fc vm status | grep >/dev/null ': running'; then "$SBX" rm "$NAME" >/dev/null 2>&1 || true; fi
   "$SBX" fc vm rm --yes >/dev/null 2>&1 || true
 
-  if "$SBX" fc vm status | grep -q ': absent$'; then ok "helper VM removed"; else bad "helper VM $SBX_FC_VM_NAME is still there"; fi
+  if "$SBX" fc vm status | grep >/dev/null ': absent$'; then ok "helper VM removed"; else bad "helper VM $SBX_FC_VM_NAME is still there"; fi
 
   ctx_after=$(docker context show 2>/dev/null || true)
   if [ "$ctx_before" = "$ctx_after" ]; then ok "docker context unchanged ($ctx_after)"; else bad "docker context moved" "$ctx_before -> $ctx_after"; fi
@@ -79,14 +79,14 @@ echo "== helper VM"
 t0=$(date +%s)
 if "$SBX" fc vm start; then ok "created and started in $(( $(date +%s) - t0 ))s"; else bad "sbx fc vm start failed"; exit 1; fi
 
-if "$SBX" fc vm status | grep -q 'inside: active'; then ok "sbx serve --provider firecracker is active inside"; else bad "the in-VM daemon is not active" "$("$SBX" fc vm status)"; fi
+if "$SBX" fc vm status | grep >/dev/null 'inside: active'; then ok "sbx serve --provider firecracker is active inside"; else bad "the in-VM daemon is not active" "$("$SBX" fc vm status)"; fi
 
 echo "== host side"
 # The OpenSandbox API cannot create a microVM yet (its sandboxes take sbx's agent as a volume),
 # so asking for it is refused at startup, before the helper VM is touched.
 if out=$("$SBX" serve --provider firecracker --osb-addr 127.0.0.1:18089 2>&1); then
   bad "serve --osb-addr on firecracker was accepted"
-elif printf '%s' "$out" | grep -q 'osb-addr with --provider firecracker'; then
+elif printf '%s' "$out" | grep >/dev/null 'osb-addr with --provider firecracker'; then
   ok "serve --osb-addr on firecracker is refused, with the reason"
 else
   bad "serve --osb-addr refused for another reason" "$out"
@@ -106,7 +106,7 @@ if grep -q 'is serving' "$WORK/front.log"; then ok "host front up"; else bad "ho
 echo "== a microVM sandbox, from the Mac"
 if "$SBX" create "$NAME" --template nginx >"$WORK/create.log" 2>&1; then ok "sbx create --provider firecracker"; else bad "create failed" "$(tail -5 "$WORK/create.log")"; exit 1; fi
 
-if "$SBX" list | grep -q "$NAME"; then ok "sbx list shows it"; else bad "sbx list does not show $NAME"; fi
+if "$SBX" list | grep >/dev/null "$NAME"; then ok "sbx list shows it"; else bad "sbx list does not show $NAME"; fi
 
 eval "$("$SBX" env "$NAME" --shell posix)"
 [ -n "${WEB_PORT:-}" ] && ok "sbx env: WEB_PORT=$WEB_PORT" || { bad "sbx env exported no WEB_PORT"; exit 1; }
@@ -126,7 +126,7 @@ else
 fi
 
 out=$("$SBX" exec "$NAME" nginx nginx -v 2>&1)
-if printf '%s' "$out" | grep -q 'nginx version'; then ok "sbx exec: $out"; else bad "sbx exec" "$out"; fi
+if printf '%s' "$out" | grep >/dev/null 'nginx version'; then ok "sbx exec: $out"; else bad "sbx exec" "$out"; fi
 
 if "$SBX" logs "$NAME" nginx --tail 5 >/dev/null 2>&1; then ok "sbx logs"; else bad "sbx logs failed"; fi
 

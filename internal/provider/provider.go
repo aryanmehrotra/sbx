@@ -38,16 +38,17 @@ const (
 	labelService = "sbx.service" // its name within the sandbox
 	labelPorts   = "sbx.ports"   // public:backing pairs sbx serve should front
 
-	labelEgressAllow   = "sbx.egress.allow"   // comma-joined egress allow-list, when set
-	labelEgressGateway = "sbx.egress.gateway" // the bridge gateway its egress filter listens on
-	labelEgressStat    = "sbx.egress.stat"    // loopback address of a container filter's activity endpoint
-	labelEgressPolicy  = "sbx.egress.policy"  // the egress policy the spec declared, as JSON
-	labelEgressToken   = "sbx.egress.token"   // the secret a container filter's control endpoint requires
-	labelIdle          = "sbx.idle"           // per-service idle override, when set
-	labelDependsOn     = "sbx.dependsOn"      // comma-joined depends_on, so wake can follow it
-	labelOnIdle        = "sbx.onIdle"         // "freeze" when idle should pause rather than stop
-	labelOSB           = "sbx.osb"            // set on containers the OpenSandbox API created: whose they are
-	labelIsolation     = "sbx.isolation"      // the isolation tier it was created with, so `sbx add` can match it
+	labelEgressAllow       = "sbx.egress.allow"        // comma-joined egress allow-list, when set
+	labelEgressDenyGateway = "sbx.egress.deny.gateway" // the gateway of a deny service's bridge
+	labelEgressGateway     = "sbx.egress.gateway"      // the bridge gateway its egress filter listens on
+	labelEgressStat        = "sbx.egress.stat"         // loopback address of a container filter's activity endpoint
+	labelEgressPolicy      = "sbx.egress.policy"       // the egress policy the spec declared, as JSON
+	labelEgressToken       = "sbx.egress.token"        // the secret a container filter's control endpoint requires
+	labelIdle              = "sbx.idle"                // per-service idle override, when set
+	labelDependsOn         = "sbx.dependsOn"           // comma-joined depends_on, so wake can follow it
+	labelOnIdle            = "sbx.onIdle"              // "freeze" when idle should pause rather than stop
+	labelOSB               = "sbx.osb"                 // set on containers the OpenSandbox API created: whose they are
+	labelIsolation         = "sbx.isolation"           // the isolation tier it was created with, so `sbx add` can match it
 
 	// Kubernetes label keys are stricter than docker's, so the cluster side uses its own
 	// names rather than risking a silently rejected manifest.
@@ -108,6 +109,10 @@ type Unit struct {
 	// runs a filtering proxy for it on the gateway. Both empty when there is no allow-list.
 	EgressAllow   []string
 	EgressGateway string
+
+	// EgressDenyGateway is the gateway of a docker egress bridge this service is denied on with no
+	// filter. The daemon guards it; unlike EgressGateway nothing listens there.
+	EgressDenyGateway string
 
 	// EgressStat is the loopback address of a container filter's activity endpoint, or "".
 	//

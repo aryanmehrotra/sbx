@@ -13,7 +13,7 @@ func writes(cmds []string) []string {
 
 	for _, c := range cmds {
 		c = strings.TrimPrefix(c, "-t mangle ")
-		if !strings.HasPrefix(c, "-C") && !strings.HasPrefix(c, "-n -L") && !strings.HasPrefix(c, "-N") {
+		if !strings.HasPrefix(c, "-C") && !strings.HasPrefix(c, "-n -L") && !strings.HasPrefix(c, "-S") && !strings.HasPrefix(c, "-N") {
 			out = append(out, c)
 		}
 	}
