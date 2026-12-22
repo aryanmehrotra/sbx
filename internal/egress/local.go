@@ -20,7 +20,9 @@ func OnThisHost(ranges ...netip.Prefix) func(netip.Addr) bool {
 
 func onThisHost(addrs func() ([]net.Addr, error), ranges []netip.Prefix) func(netip.Addr) bool {
 	return func(a netip.Addr) bool {
-		a = a.Unmap()
+		// The zone off first: Prefix.Contains is false for a zoned address. Filter refuses one
+		// outright (Filter.refused); this keeps the func right for a caller that asks it directly.
+		a = a.Unmap().WithZone("")
 
 		if hostLocal(a) {
 			return true
@@ -54,13 +56,20 @@ func onThisHost(addrs func() ([]net.Addr, error), ranges []netip.Prefix) func(ne
 
 // Private is what a microVM's filter refuses by default beyond the host itself: RFC 1918, CGNAT
 // (100.64.0.0/10, also tailscale's), IPv6 unique-local, and "this network" (0.0.0.0/8, which
-// Linux dials as the local host). Link-local is refused already, as HostLocal.
+// Linux dials as the local host), Azure's platform address (168.63.129.16, a public-looking
+// address only the VM can reach), IETF protocol assignments (192.0.0.0/24, where Oracle Cloud
+// keeps its metadata at 192.0.0.192) and the local-use NAT64 prefix (64:ff9b:1::/48). Link-local
+// is refused already, as HostLocal. The well-known NAT64 prefix and 6to4 are judged by the IPv4
+// address inside them (Filter.refused).
 var Private = []netip.Prefix{
 	netip.MustParsePrefix("0.0.0.0/8"),
 	netip.MustParsePrefix("10.0.0.0/8"),
 	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("168.63.129.16/32"),
 	netip.MustParsePrefix("172.16.0.0/12"),
+	netip.MustParsePrefix("192.0.0.0/24"),
 	netip.MustParsePrefix("192.168.0.0/16"),
+	netip.MustParsePrefix("64:ff9b:1::/48"),
 	netip.MustParsePrefix("fc00::/7"),
 }
 
@@ -80,7 +89,7 @@ func vmRefuse(addrs func() ([]net.Addr, error), plan netip.Prefix, widen []netip
 	host := onThisHost(addrs, []netip.Prefix{plan})
 
 	return func(a netip.Addr) bool {
-		a = a.Unmap()
+		a = a.Unmap().WithZone("")
 
 		switch {
 		case host(a):
