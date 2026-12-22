@@ -120,7 +120,12 @@ func (f *fakeTables) run(_ context.Context, args ...string) (string, error) {
 	case "-A":
 		f.chains[chain] = append(rules, rule)
 	case "-I": // -I INPUT 1 <rule>
-		f.chains[chain] = append([]string{strings.Join(args[3:], " ")}, rules...)
+		at, err := strconv.Atoi(args[2])
+		if err != nil || at < 1 || at > len(rules)+1 {
+			return "", missing
+		}
+
+		f.chains[chain] = slices.Insert(slices.Clone(rules), at-1, strings.Join(args[3:], " "))
 	case "-C":
 		if !slices.Contains(rules, rule) {
 			return "", missing
