@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/netip"
 	"slices"
 	"strings"
@@ -19,7 +20,7 @@ import (
 // the daemon, so no sandbox policy may open it. Measured on v0.18.0 before this: an allowed
 // *.sslip.io name for the VM's own 172.31.0.123 was dialled and answered.
 func TestADockerSandboxFilterRefusesPrivateAndHostAddresses(t *testing.T) {
-	refuse := hostedRefuse("", nil)
+	refuse := hostedRefuse(nil)
 
 	for _, a := range []string{
 		"10.0.0.5", "172.31.0.123", "172.17.0.1", "192.168.1.1", "100.64.0.1",
@@ -40,7 +41,7 @@ func TestADockerSandboxFilterRefusesPrivateAndHostAddresses(t *testing.T) {
 // The operator, and only the operator, widens it: --vm-egress-allow opens a private range to
 // every filter this daemon hosts, docker's included, but never the host itself.
 func TestTheOperatorWidensADockerFilterButNeverOpensTheHost(t *testing.T) {
-	refuse := hostedRefuse("", []netip.Prefix{netip.MustParsePrefix("10.20.0.0/16")})
+	refuse := hostedRefuse([]netip.Prefix{netip.MustParsePrefix("10.20.0.0/16")})
 
 	if refuse(netip.MustParseAddr("10.20.1.5")) {
 		t.Error("10.20.1.5 is inside --vm-egress-allow and was refused")
@@ -55,10 +56,15 @@ func TestTheOperatorWidensADockerFilterButNeverOpensTheHost(t *testing.T) {
 	}
 }
 
-// A microVM's filter keeps its own plan.
-func TestAMicroVMFilterStillRefusesItsPlan(t *testing.T) {
-	if !hostedRefuse("sbxfc3", nil)(netip.MustParseAddr("10.231.3.1")) {
-		t.Error("a microVM filter must refuse its own plan")
+// Neither the microVMs' plan nor sbx's docker block is opened by any widening, for either kind of
+// filter.
+func TestNoWideningOpensEitherPlan(t *testing.T) {
+	refuse := hostedRefuse([]netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")})
+
+	for _, a := range []string{"10.231.3.1", "198.18.9.1", "198.19.3.2"} {
+		if !refuse(netip.MustParseAddr(a)) {
+			t.Errorf("%s: dialled, want refused", a)
+		}
 	}
 }
 
@@ -129,7 +135,7 @@ func testGuard(i *ipt, ifaces map[string]string) *fc.Guard {
 				return n, nil
 			}
 
-			return "", errors.New("no interface holds " + gw)
+			return "", fmt.Errorf("%w %s", fc.ErrNoInterface, gw)
 		}}
 }
 
@@ -143,7 +149,7 @@ func TestTheStartupSweepRemovesOnlyChainsOfBridgesThatAreGone(t *testing.T) {
 	}}
 	d := &daemon{egressGuard: testGuard(i, map[string]string{"198.18.2.1": "br-up"})}
 
-	d.sweepOrphanEgressGuards()
+	d.sweepOrphanEgressGuards(context.Background())
 
 	all := strings.Join(i.cmds, "\n")
 
@@ -173,7 +179,7 @@ func TestEnsureFollowsTheGatewayToItsNewInterface(t *testing.T) {
 	i := &ipt{}
 	d := &daemon{egressGuard: testGuard(i, map[string]string{"198.18.9.1": "br-new"})}
 
-	got := d.ensureEgressGuard("sb", fc.EgressBridge{Iface: "br-old", GW: "198.18.9.1"})
+	got := d.ensureEgressGuard(context.Background(), "sb", fc.EgressBridge{Iface: "br-old", GW: "198.18.9.1"}, nil)
 	if got.Bridge() != "br-new" {
 		t.Fatalf("guarded bridge = %q, want br-new", got.Bridge())
 	}
@@ -194,7 +200,7 @@ func TestInstallEgressGuardRefusesAGatewayOutsideSbxsBlock(t *testing.T) {
 	d := &daemon{egressGuard: testGuard(i, map[string]string{"172.17.0.1": "docker0", "fd00::1": "br-6"})}
 
 	for _, gw := range []string{"172.17.0.1", "fd00::1"} {
-		if _, ok := d.installEgressGuard("sb", gw); ok {
+		if _, ok := d.installEgressGuard(context.Background(), "sb", gw); ok {
 			t.Errorf("a guard was installed for %s", gw)
 		}
 	}
@@ -203,7 +209,7 @@ func TestInstallEgressGuardRefusesAGatewayOutsideSbxsBlock(t *testing.T) {
 		t.Errorf("iptables was run for a refused gateway: %q", i.cmds)
 	}
 
-	if _, ok := d.installEgressGuard("sb", "198.18.4.1"); ok {
+	if _, ok := d.installEgressGuard(context.Background(), "sb", "198.18.4.1"); ok {
 		t.Error("no interface holds 198.18.4.1, yet a guard was reported")
 	}
 }
@@ -220,7 +226,7 @@ func TestEnsureHooksTheNewInterfaceBeforeReleasingTheOldOne(t *testing.T) {
 	}}
 	d := &daemon{egressGuard: testGuard(i, map[string]string{"198.18.9.1": "br-new"})}
 
-	d.ensureEgressGuard("sb", fc.EgressBridge{Iface: "br-old", GW: "198.18.9.1"})
+	d.ensureEgressGuard(context.Background(), "sb", fc.EgressBridge{Iface: "br-old", GW: "198.18.9.1"}, nil)
 
 	hook := slices.Index(i.cmds, "-I INPUT 1 -i br-new -j "+chain)
 	unhook := slices.Index(i.cmds, "-D INPUT -i br-old -j "+chain)
@@ -243,7 +249,7 @@ func TestEnsureKeepsTheOldBridgeWhenTheNewOneCannotBeHooked(t *testing.T) {
 	i := &ipt{fail: "-I INPUT"}
 	d := &daemon{egressGuard: testGuard(i, map[string]string{"198.18.9.1": "br-new"})}
 
-	got := d.ensureEgressGuard("sb", fc.EgressBridge{Iface: "br-old", GW: "198.18.9.1"})
+	got := d.ensureEgressGuard(context.Background(), "sb", fc.EgressBridge{Iface: "br-old", GW: "198.18.9.1"}, nil)
 	if got.Bridge() != "br-old" {
 		t.Fatalf("guarded bridge = %q, want br-old kept", got.Bridge())
 	}
@@ -262,7 +268,7 @@ func TestTheStartupSweepIgnoresChainsOutsideSbxsBlock(t *testing.T) {
 	}}
 	d := &daemon{egressGuard: testGuard(i, nil)}
 
-	d.sweepOrphanEgressGuards()
+	d.sweepOrphanEgressGuards(context.Background())
 
 	for _, c := range i.cmds {
 		if strings.Contains(c, "SBX-EG10-0-0-1") {
@@ -283,30 +289,30 @@ func TestAPermanentlyFailingGuardInstallWarnsOncePerGateway(t *testing.T) {
 	d := &daemon{egressGuard: testGuard(i, map[string]string{"198.18.9.1": "br-a", "198.18.10.1": "br-b"})}
 
 	for range 3 {
-		d.installEgressGuard("sb", "198.18.9.1")
+		d.installEgressGuard(context.Background(), "sb", "198.18.9.1")
 	}
 
 	if n := strings.Count(buf.String(), "egress guard on br-a: iptables"); n != 1 {
 		t.Fatalf("the same failure was logged %d times, want 1:\n%s", n, buf.String())
 	}
 
-	d.installEgressGuard("sb2", "198.18.10.1")
+	d.installEgressGuard(context.Background(), "sb2", "198.18.10.1")
 
 	if n := strings.Count(buf.String(), "egress guard on br-b: iptables"); n != 1 {
 		t.Fatalf("another gateway's failure was logged %d times, want 1:\n%s", n, buf.String())
 	}
 
 	i.fail = "-t mangle -I"
-	d.installEgressGuard("sb", "198.18.9.1")
+	d.installEgressGuard(context.Background(), "sb", "198.18.9.1")
 
 	if n := strings.Count(buf.String(), "egress guard on br-a: iptables"); n != 2 {
 		t.Fatalf("a changed failure was logged %d times in all, want 2:\n%s", n, buf.String())
 	}
 
 	i.fail = ""
-	d.installEgressGuard("sb", "198.18.9.1") // succeeds: the record is cleared
+	d.installEgressGuard(context.Background(), "sb", "198.18.9.1") // succeeds: the record is cleared
 	i.fail = "-I INPUT"
-	d.installEgressGuard("sb", "198.18.9.1")
+	d.installEgressGuard(context.Background(), "sb", "198.18.9.1")
 
 	if n := strings.Count(buf.String(), "egress guard on br-a: iptables"); n != 3 {
 		t.Fatalf("a failure after a success was logged %d times in all, want 3:\n%s", n, buf.String())

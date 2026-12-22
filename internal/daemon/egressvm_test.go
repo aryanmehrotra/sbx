@@ -43,6 +43,7 @@ func TestAMicroVMFilterIsHostedAndRefusesTheHostBehindIt(t *testing.T) {
 
 	port := freePort(t)
 	d := &daemon{egressDir: t.TempDir(), egress: map[string]*egressProxy{}, egressPort: port,
+		egressGuard: testGuard(&ipt{}, nil),
 		provider: &filterProvider{f: provider.EgressFilter{Sandbox: "vm", Gateway: "127.0.0.1",
 			Services: []string{"cache"}, Declared: open}}}
 
@@ -75,7 +76,8 @@ func TestAMicroVMFilterIsHostedAndRefusesTheHostBehindIt(t *testing.T) {
 	dock := vmUnit
 	dock.Sandbox, dock.EgressBridge = "ctr", ""
 
-	d2 := &daemon{egressDir: t.TempDir(), egress: map[string]*egressProxy{}, egressPort: freePort(t)}
+	d2 := &daemon{egressDir: t.TempDir(), egress: map[string]*egressProxy{}, egressPort: freePort(t),
+		egressGuard: testGuard(&ipt{}, nil)}
 	d2.reconcileEgress([]provider.Unit{dock})
 
 	px2 := d2.egress["127.0.0.1"]

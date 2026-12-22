@@ -2,9 +2,12 @@ package fc
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -28,6 +31,7 @@ func TestADockerEgressBridgeIsClosedToTheHostButKeepsForward(t *testing.T) {
 	}
 
 	want := []string{
+		"! -s 198.18.144.0/24 -j DROP",
 		"-m conntrack --ctstate ESTABLISHED,RELATED -j RETURN",
 		"-p tcp -d 198.18.144.1 --dport 20999 -j RETURN",
 		"-d 198.18.144.1 -j DROP",
@@ -233,9 +237,9 @@ func TestParseEgressChainsFindsTheBridgeAndSkipsStrangers(t *testing.T) {
 	}, "\n")
 
 	got := ParseEgressChains(out)
-	want := []OrphanChain{{GW: "198.18.144.1", Iface: "br-e394"}, {GW: "198.19.9.1"}}
+	want := []OrphanChain{{GW: "198.18.144.1", Ifaces: []string{"br-e394"}}, {GW: "198.19.9.1"}}
 
-	if !slices.Equal(got, want) {
+	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("ParseEgressChains = %+v, want %+v", got, want)
 	}
 }
@@ -250,11 +254,11 @@ func TestEgressChainsReadsBothTablesAndRoundTripsRelease(t *testing.T) {
 	}
 
 	chains, err := g.EgressChains(context.Background())
-	if err != nil || !slices.Equal(chains, []OrphanChain{{GW: "198.18.77.1", Iface: "br-gone"}}) {
+	if err != nil || !reflect.DeepEqual(chains, []OrphanChain{{GW: "198.18.77.1", Ifaces: []string{"br-gone"}}}) {
 		t.Fatalf("EgressChains = %+v, %v", chains, err)
 	}
 
-	if err := g.Release(context.Background(), EgressBridge{Iface: chains[0].Iface, GW: chains[0].GW}); err != nil {
+	if err := g.Release(context.Background(), EgressBridge{Iface: chains[0].Ifaces[0], GW: chains[0].GW}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -263,43 +267,221 @@ func TestEgressChainsReadsBothTablesAndRoundTripsRelease(t *testing.T) {
 	}
 }
 
-// Ensure on a docker egress bridge whose IPv6 docker left on writes nothing to its sysctl and
-// reports no repair: the interface is docker's, and a "put back" every 30 s would be a false alarm.
-func TestEnsureLeavesADockerBridgesIPv6Alone(t *testing.T) {
+// IPv6 from a guest to the host is not an iptables matter here, so a docker egress bridge has it
+// turned off too, and Ensure turns it off again after a sysctl reload.
+func TestEnsureClosesADockerBridgesIPv6(t *testing.T) {
 	f := newFakeTables()
 	sys := t.TempDir()
+	file := filepath.Join(sys, "net", "ipv6", "conf", "br-1", "disable_ipv6")
+
+	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	set := func(v string) {
+		if err := os.WriteFile(file, []byte(v+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	set("0")
+
 	writes := 0
-	g := &Guard{Port: 20999, Run: f.run, ProcSys: sys, Sysctl: func(string, string) error { writes++; return nil }}
+	g := &Guard{Port: 20999, Run: f.run, ProcSys: sys, Sysctl: func(_, v string) error { writes++; set(v); return nil }}
 	b := EgressBridge{Iface: "br-1", GW: "198.18.7.1"}
-
-	if err := os.MkdirAll(filepath.Join(sys, "net", "ipv6", "conf", "br-1"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := os.WriteFile(filepath.Join(sys, "net", "ipv6", "conf", "br-1", "disable_ipv6"), []byte("0\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
 
 	if err := g.Install(context.Background(), b); err != nil {
 		t.Fatal(err)
 	}
 
-	repaired, err := g.Ensure(context.Background(), b)
-	if err != nil || repaired {
-		t.Fatalf("Ensure = %v, %v; want no repair and no error", repaired, err)
+	if repaired, err := g.Ensure(context.Background(), b); err != nil || !repaired || writes != 1 {
+		t.Fatalf("Ensure = %v, %v after %d writes; want IPv6 turned off once", repaired, err, writes)
 	}
 
-	if writes != 0 {
-		t.Fatalf("Ensure wrote %d sysctl(s) on a docker bridge", writes)
+	if repaired, err := g.Ensure(context.Background(), b); err != nil || repaired || writes != 1 {
+		t.Fatalf("second Ensure = %v, %v after %d writes; want nothing to do", repaired, err, writes)
 	}
 
-	if whole, err := g.Whole(context.Background(), b); err != nil || !whole {
-		t.Fatalf("Whole = %v, %v; want true", whole, err)
+	// One that will not turn off is an error, and the iptables half is repaired all the same.
+	set("0")
+	g.Sysctl = func(string, string) error { return errors.New("read-only file system") }
+	f.chains["mangle/PREROUTING"] = []string{"-j CNI-MARK"}
+
+	if _, err := g.Ensure(context.Background(), b); !errors.Is(err, ErrIPv6On) {
+		t.Fatalf("Ensure = %v, want ErrIPv6On", err)
 	}
 
-	f.chains["mangle/PREROUTING"] = []string{"-j CNI-MARK"} // a firewall reload
+	if !slices.Contains(f.chains["mangle/PREROUTING"], "-i br-1 -j "+b.Chain()) {
+		t.Fatal("the hook was not put back")
+	}
+}
 
-	if repaired, err := g.Ensure(context.Background(), b); err != nil || !repaired {
-		t.Fatalf("Ensure after a flush = %v, %v; want a repair", repaired, err)
+func TestABridgeWithNoFilterHasNoDoorAndNeverClosesAnothers(t *testing.T) {
+	ctx := context.Background()
+	open := EgressBridge{Iface: "br-1", GW: "198.18.7.1"}
+	shut := open
+	shut.NoDoor = true
+
+	hasPort := func(f *fakeTables) bool {
+		return slices.ContainsFunc(f.chains[open.Chain()], func(r string) bool { return strings.Contains(r, "--dport") }) ||
+			slices.ContainsFunc(f.chains["mangle/"+open.Chain()], func(r string) bool { return strings.Contains(r, "--dport") })
+	}
+
+	f := newFakeTables()
+	g := f.guard()
+
+	if err := g.Install(ctx, shut); err != nil {
+		t.Fatal(err)
+	}
+
+	if hasPort(f) || !slices.Contains(f.chains[open.Chain()], "-j DROP") {
+		t.Fatalf("a deny bridge's chains: %q", f.chains)
+	}
+
+	// A filtered service joins the bridge: the door opens, in a chain that is already hooked,
+	// which is never flushed on the way.
+	f.cmds = nil
+
+	if err := g.Install(ctx, open); err != nil {
+		t.Fatal(err)
+	}
+
+	if slices.ContainsFunc(f.cmds, func(c string) bool { return strings.Contains(c, "-F ") }) {
+		t.Fatalf("a hooked chain was flushed: %q", f.cmds)
+	}
+
+	want := []string{"-m conntrack --ctstate ESTABLISHED,RELATED -j RETURN", "-p tcp -d 198.18.7.1 --dport 20999 -j ACCEPT", "-j DROP"}
+	if got := f.chains[open.Chain()]; !slices.Equal(got, want) {
+		t.Fatalf("rewritten chain = %q, want %q", got, want)
+	}
+
+	// The deny service's own install, and its Ensure, leave that door.
+	for range 2 {
+		if err := g.Install(ctx, shut); err != nil {
+			t.Fatal(err)
+		}
+
+		if repaired, err := g.Ensure(ctx, shut); err != nil || repaired {
+			t.Fatalf("Ensure(deny) = %v, %v", repaired, err)
+		}
+	}
+
+	// Nor when the deny service is the one to repair a chain that lost a rule.
+	chain := open.Chain()
+	f.chains[chain] = slices.DeleteFunc(f.chains[chain], func(r string) bool { return r == "-j DROP" })
+
+	if repaired, err := g.Ensure(ctx, shut); err != nil || !repaired {
+		t.Fatalf("Ensure(deny) of a damaged chain = %v, %v", repaired, err)
+	}
+
+	if got := f.chains[chain]; !slices.Equal(got, want) {
+		t.Fatalf("the deny service's repair left %q, want %q", got, want)
+	}
+}
+
+// A rule taken out of a chain (not only the final DROP, not only a hook) is put back.
+func TestEnsurePutsBackAnySingleRule(t *testing.T) {
+	ctx := context.Background()
+	f := newFakeTables()
+	g := f.guard()
+	b := EgressBridge{Iface: "br-1", GW: "198.18.7.1"}
+
+	if err := g.Install(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, chain := range []string{b.Chain(), "mangle/" + b.Chain()} {
+		whole := slices.Clone(f.chains[chain])
+
+		for i := range whole {
+			f.chains[chain] = slices.Delete(slices.Clone(whole), i, i+1)
+
+			if repaired, err := g.Ensure(ctx, b); err != nil || !repaired {
+				t.Fatalf("%s without %q: Ensure = %v, %v", chain, whole[i], repaired, err)
+			}
+
+			if got := f.chains[chain]; !slices.Equal(got, whole) {
+				t.Fatalf("%s without %q: rebuilt as %q", chain, whole[i], got)
+			}
+		}
+	}
+}
+
+// Docker renames a bridge it makes again on the same subnet: the sweep drops every hook of a gone
+// gateway, and only the stale ones of a live one. Not knowing is not gone.
+func TestSweepEgressHandlesEveryHookAndKeepsWhatItCannotSee(t *testing.T) {
+	ctx := context.Background()
+	f := newFakeTables()
+	b := EgressBridge{Iface: "br-new", GW: "198.18.7.1"}
+	block := netip.MustParsePrefix("198.18.0.0/15")
+	resolve := func(string) (string, error) { return "br-new", nil }
+	g := f.guard()
+	g.Iface = func(gw string) (string, error) { return resolve(gw) }
+
+	if err := g.Install(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+
+	stale := "-i br-old -j " + b.Chain()
+	f.chains["INPUT"] = append(f.chains["INPUT"], stale)
+	f.chains["mangle/PREROUTING"] = append(f.chains["mangle/PREROUTING"], stale)
+
+	if removed, err := g.SweepEgress(ctx, block); err != nil || len(removed) != 0 {
+		t.Fatalf("sweep of a live bridge = %v, %v", removed, err)
+	}
+
+	if slices.Contains(f.chains["INPUT"], stale) || slices.Contains(f.chains["mangle/PREROUTING"], stale) {
+		t.Fatal("the hook of the bridge's old name survived")
+	}
+
+	if whole, err := g.tablesWhole(ctx, b); err != nil || !whole {
+		t.Fatalf("the live guard: %v, %v", whole, err)
+	}
+
+	resolve = func(string) (string, error) { return "", errors.New("netlink: interrupted") }
+
+	if removed, err := g.SweepEgress(ctx, block); err == nil || len(removed) != 0 {
+		t.Fatalf("sweep that cannot look = %v, %v", removed, err)
+	}
+
+	if whole, _ := g.tablesWhole(ctx, b); !whole {
+		t.Fatal("a failed lookup released the guard")
+	}
+
+	f.chains["INPUT"] = append(f.chains["INPUT"], stale)
+	f.chains["mangle/PREROUTING"] = append(f.chains["mangle/PREROUTING"], stale)
+	resolve = func(gw string) (string, error) { return "", fmt.Errorf("%w %s", ErrNoInterface, gw) }
+
+	removed, err := g.SweepEgress(ctx, block)
+	if err != nil || !slices.Equal(removed, []string{b.GW}) {
+		t.Fatalf("sweep of a gone bridge = %v, %v", removed, err)
+	}
+
+	if chains, _ := g.EgressChains(ctx); len(chains) != 0 {
+		t.Fatalf("left after the sweep: %+v", chains)
+	}
+}
+
+func TestGuardFindsIptablesOutsidePATH(t *testing.T) {
+	dir := t.TempDir()
+
+	if err := os.WriteFile(filepath.Join(dir, "iptables"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	old := sbinDirs
+	sbinDirs = []string{dir}
+
+	t.Cleanup(func() { sbinDirs = old })
+	t.Setenv("PATH", t.TempDir())
+
+	if bin, err := findIptables(); err != nil || bin != filepath.Join(dir, "iptables") {
+		t.Fatalf("findIptables = %q, %v", bin, err)
+	}
+
+	sbinDirs = nil
+
+	if err := Available(); !errors.Is(err, ErrNoFirewall) {
+		t.Fatalf("Available = %v", err)
 	}
 }

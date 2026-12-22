@@ -1088,8 +1088,9 @@ Now the hosted docker filter uses `egress.VMRefuse` with `198.18.0.0/15` as its 
 docker provider installs `fc.Guard` on the bridge (`fc.EgressBridge`) when it makes it, before a
 container is on it, and the daemon installs, retries and re-checks it, keeping FORWARD so an inbound
 published port still works. The chain is named by all four octets of the gateway, takes the bridge's
-own /24 through mangle (br_netfilter shows bridged frames to PREROUTING), and a daemon sweeps the
-chains of bridges that are gone, only those inside sbx's own block. A chain is named by the gateway
+own /24 through mangle (br_netfilter shows bridged frames to PREROUTING), drops any other source,
+and a daemon sweeps the chains of bridges that are gone, only those inside sbx's own block.
+A chain is named by the gateway
 and its hooks by the interface, so releasing a bridge never flushes a chain another bridge still
 jumps to (a sandbox recreated on the same /24 under a new bridge), and the daemon hooks the new
 interface before it releases the old one. `sbx create` and `sbx serve` take one file lock
@@ -1099,8 +1100,16 @@ reconciled, so refusing stops no packet. The provider's create could refuse, but
 the docker group cannot write iptables and would be locked out of every filtered sandbox; its
 warning says the host stays open until a root `sbx serve` installs the guard, and a caller such as
 ZopDay checks the chain itself. The daemon logs a failing install once, and again when the error
-changes, and retries on the same clock. It is IPv4 only. A container filter is unchanged:
-its refusal list is `egress.Doors`, and its host is a VM the operator owns.
+changes, and retries on the same clock. A container filter's host is a VM the operator owns, so it
+gets no guard and its refusal list stays `egress.Doors`.
+
+A second review (2026-12-22) set these rules. A guard lives as long as its bridge: a unit missing
+from one discovery pass (a recreate, a handover) releases nothing. A deny bridge is guarded too,
+with no port, and labelled so the daemon can find it. A start of an existing container checks the
+guard first, because a reboot takes the rules and `sbx exec` needs no daemon. A repair never
+flushes a hooked chain. A hosted filter serves only its bridge's /24, because it listens on a host
+address that other bridges reach. IPv6 is switched off on the bridge, as on a microVM's; unlike
+there, a failure warns, for the same reason the rest of this guard does.
 
 ---
 
@@ -1812,11 +1821,11 @@ a guest's link-local address has nothing to talk to. What makes it safe to own:
   whose guard the daemon's reconcile cannot put back keeps its running VMs (killing them would be a
   second, silent failure) and is logged; no VM starts on it until the guard is whole.
 - **Checked, not rewritten, on the wake path.** Made when the bridge is made; on every wake and every
-  daemon reconcile, six `iptables -C` checks (each hook and each chain's final `DROP`) and no write
+  daemon reconcile, one `iptables -C` check for each hook and each rule, and no write
   while the guard is whole. A rule a firewall reload or `iptables -F` removed is put back on the next
-  wake or within one refresh interval, and said so in the log. A repair leaves a chain that is
-  still whole alone - flushing one that a hook still jumps to would open the bridge while it is
-  empty. (Until v0.12 a flushed rule stayed gone until the sandbox was recreated; security review
+  wake or within one refresh interval, and said so in the log. A repair never flushes a chain that
+  a hook jumps to, which would open the bridge while it is empty: it inserts the new rules above
+  the old ones and then deletes the old. (Until v0.12 a flushed rule stayed gone until the sandbox was recreated; security review
   M4.)
 
 Measured in the same helper VM, with a host listener on `0.0.0.0:18999`: the host reached

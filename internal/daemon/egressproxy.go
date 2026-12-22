@@ -14,7 +14,6 @@ import (
 
 	"github.com/aryanmehrotra/sbx/internal/credvault"
 	"github.com/aryanmehrotra/sbx/internal/egress"
-	"github.com/aryanmehrotra/sbx/internal/fc"
 	"github.com/aryanmehrotra/sbx/internal/logs"
 	"github.com/aryanmehrotra/sbx/internal/provider"
 )
@@ -46,14 +45,6 @@ type egressProxy struct {
 	// are minutes, which makes a second finer granularity than the decision ever needs, and
 	// it keeps a busy download off the lock the wake path also takes.
 	lastTouch atomic.Int64
-
-	// guardWanted is true for a docker egress bridge whose filter this daemon hosts (a microVM's
-	// bridge is guarded by the firecracker provider). guard is what is installed - nil until an
-	// install succeeds, so a failed one is retried (guardDecision) - and guardChecked when the
-	// last install or Ensure was started.
-	guardWanted  bool
-	guard        fc.Bridge
-	guardChecked time.Time
 }
 
 // Egress is the daemon's egress policy API. Writes through it reach the filters this daemon
@@ -186,20 +177,25 @@ func (d *daemon) reconcileEgress(found []provider.Unit) {
 
 	// Guard work shells out to iptables, so it is queued here and run after the lock is released
 	// (deferred before the lock, so it runs after the unlock): the wake path takes the same lock.
-	var guardOps []func()
-
-	// Once per daemon, before the first reconcile's own installs: chains left by bridges that went
-	// while no daemon was watching.
-	d.egressSweepOnce.Do(func() { guardOps = append(guardOps, d.sweepOrphanEgressGuards) })
+	var guardOps []func(context.Context)
 
 	defer func() {
+		// One deadline for the whole pass, so a stuck xtables lock costs one wait, not one
+		// per bridge.
+		ctx, cancel := context.WithTimeout(context.Background(), egressGuardTimeout)
+		defer cancel()
+
 		for _, op := range guardOps {
-			op()
+			op(ctx)
 		}
 	}()
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
+
+	// The guards are tracked apart from the filters: a filter goes when its sandbox is missing
+	// from one discovery pass, or is renamed, and the guard must stay while the bridge is up.
+	guardOps = d.planEgressGuards(found, time.Now())
 
 	for gw, p := range d.egress {
 		want, ok := next[gw]
@@ -214,11 +210,6 @@ func (d *daemon) reconcileEgress(found []provider.Unit) {
 			// apart from the one that held the gateway before it: closing by the OLD proxy's
 			// sandbox name is what stops a new sandbox inheriting a stranger's credentials.
 			d.Credentials().Close(p.sandbox)
-
-			if p.guard != nil {
-				b, sandbox := p.guard, p.sandbox
-				guardOps = append(guardOps, func() { d.releaseEgressGuard(sandbox, b) })
-			}
 
 			continue
 		}
@@ -235,20 +226,6 @@ func (d *daemon) reconcileEgress(found []provider.Unit) {
 			}
 		}
 
-		switch guardDecision(p.guardWanted, p.guard != nil, p.guardChecked, time.Now()) {
-		case guardEnsure:
-			p.guardChecked = time.Now()
-			b, sandbox, proxy, gateway := p.guard, p.sandbox, p, gw
-			guardOps = append(guardOps, func() { d.setGuard(gateway, proxy, d.ensureEgressGuard(sandbox, b)) })
-		case guardInstall:
-			p.guardChecked = time.Now()
-			sandbox, proxy, gateway := p.sandbox, p, gw
-			guardOps = append(guardOps, func() {
-				if b, ok := d.installEgressGuard(sandbox, gateway); ok {
-					d.setGuard(gateway, proxy, b)
-				}
-			})
-		}
 	}
 
 	// Start the ones that should be running and are not.
@@ -302,54 +279,47 @@ func (d *daemon) reconcileEgress(found []provider.Unit) {
 		// operator widens them. Measured 2026-12-21 (sbx v0.18.0, docker 29, Ubuntu 22.04): with
 		// only HostLocal, an allowed name that resolved to the VM's own private address
 		// (172-31-0-123.sslip.io under an allowed *.sslip.io) was dialled and answered.
-		filter.Refuse = hostedRefuse(want.bridge, d.vmWiden)
+		filter.Refuse = hostedRefuse(d.vmWiden)
 
 		// Served through the vault's interception rather than the filter directly: a CONNECT to a
 		// destination a binding covers is terminated here so the request inside it can be read and
 		// have its credentials added, and every other request - which is all of them on a sandbox
 		// with no vault - goes to the filter untouched. The termination cannot live in the filter
 		// itself, because that package is compiled into the container filter and must hold no key.
-		srv := &http.Server{Handler: credvault.Intercept(filter, vault)}
+		//
+		// Outermost is who may ask at all (onlyFromBridge): the filter listens on a host address,
+		// which another sandbox or a docker0 container can reach, and would otherwise be served
+		// with this sandbox's allow-list and credentials.
+		srv := &http.Server{Handler: onlyFromBridge(gw, want.sandbox, credvault.Intercept(filter, vault))}
 		go func() { _ = srv.Serve(ln) }()
 
-		proxy := &egressProxy{sandbox: want.sandbox, ln: ln, filter: filter, vault: vault,
+		d.egress[gw] = &egressProxy{sandbox: want.sandbox, ln: ln, filter: filter, vault: vault,
 			declared: want.declared, savedAt: want.savedAt}
-		d.egress[gw] = proxy
-
-		// The host half of the door, for a docker bridge. A microVM's bridge (want.bridge) is
-		// guarded by the firecracker provider before it is up. The docker provider installs it too,
-		// when it makes the bridge and before a container is on it; this is the second layer, for a
-		// bridge made by an older sbx or whose rules were flushed, and it is retried every
-		// egressGuardCheckEvery until it is in place (guardDecision).
-		if want.bridge == "" {
-			proxy.guardWanted, proxy.guardChecked = true, time.Now()
-			sandbox, gateway := want.sandbox, gw
-			guardOps = append(guardOps, func() {
-				if b, ok := d.installEgressGuard(sandbox, gateway); ok {
-					d.setGuard(gateway, proxy, b)
-				}
-			})
-		}
 		logs.Default.Info(want.sandbox, "", "egress filter on %s: %s (%s)", addr, want.policy.Mode(), want.policy.Hash())
 	}
 }
 
-// setGuard records the guard installed for gw's proxy. A filter that went while the guard was
-// made leaves a guard nobody will release, so it is released here.
-func (d *daemon) setGuard(gw string, proxy *egressProxy, b fc.Bridge) {
-	d.mu.Lock()
-
-	if cur, live := d.egress[gw]; live && cur == proxy {
-		proxy.guard = b
-		d.mu.Unlock()
-
-		return
+// onlyFromBridge serves next only to clients inside the /24 of the bridge whose gateway is gw -
+// docker's egress networks and a microVM's bridge are both that size. Anything else, another
+// sandbox's bridge or a docker0 container, is refused before a policy or a credential is looked
+// at. A source address on the bridge cannot be forged from elsewhere and complete a handshake.
+func onlyFromBridge(gw, sandbox string, next http.Handler) http.Handler {
+	var subnet netip.Prefix
+	if a, err := netip.ParseAddr(gw); err == nil && a.Is4() {
+		subnet = netip.PrefixFrom(a, 24).Masked()
 	}
 
-	sandbox := proxy.sandbox
-	d.mu.Unlock()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		client, err := netip.ParseAddrPort(r.RemoteAddr)
+		if err != nil || !subnet.Contains(client.Addr().Unmap()) {
+			logs.Default.Debug(sandbox, "", "egress filter on %s refused a client outside its bridge: %s", gw, r.RemoteAddr)
+			http.Error(w, "sbx egress: this filter serves only its own sandbox", http.StatusForbidden)
 
-	d.releaseEgressGuard(sandbox, b)
+			return
+		}
+
+		next.ServeHTTP(w, r)
+	})
 }
 
 // watchEgress applies a live policy written by another process - `sbx egress` - to the filters

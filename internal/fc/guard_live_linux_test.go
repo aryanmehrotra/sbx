@@ -254,3 +254,58 @@ func TestGuardLiveHelper(t *testing.T) {
 }
 
 func fileExists(p string) bool { _, err := os.Stat(p); return err == nil }
+
+// Ensure right after Install must find the chain whole: chainWhole compares the rules this
+// kernel's iptables prints with the ones sbx wrote, and a spelling it does not read would rewrite
+// every live chain on every pass. Both shapes of a docker bridge, with the filter port and without.
+func TestGuardLiveEgressBridge(t *testing.T) {
+	if os.Getenv("SBX_GUARD_LIVE") != "1" || os.Geteuid() != 0 {
+		t.Skip("SBX_GUARD_LIVE=1 as root on Linux: makes a bridge and iptables rules")
+	}
+
+	ctx := context.Background()
+	door := EgressBridge{Iface: "sbxeg250", GW: "198.19.250.1"}
+	deny := door
+	deny.NoDoor, deny.Fresh = true, true
+
+	for name, b := range map[string]EgressBridge{"filtered": door, "deny": deny} {
+		t.Run(name, func(t *testing.T) {
+			g := NewGuard(20999)
+
+			run := func(args ...string) {
+				t.Helper()
+
+				if out, err := exec.Command("ip", args...).CombinedOutput(); err != nil {
+					t.Fatalf("ip %s: %v: %s", strings.Join(args, " "), err, out)
+				}
+			}
+
+			_ = exec.Command("ip", "link", "del", b.Iface).Run()
+			run("link", "add", b.Iface, "type", "bridge")
+
+			t.Cleanup(func() {
+				_ = g.Release(ctx, b)
+				_ = exec.Command("ip", "link", "del", b.Iface).Run()
+			})
+
+			run("addr", "add", b.GW+"/24", "dev", b.Iface)
+			run("link", "set", b.Iface, "up")
+
+			if err := g.Install(ctx, b); err != nil {
+				t.Fatalf("Install: %v", err)
+			}
+
+			if err := g.NoIPv6(b); err != nil {
+				t.Fatalf("NoIPv6: %v", err)
+			}
+
+			// A second Guard, as the daemon has: it did not write these rules.
+			b.Fresh = false
+			if repaired, err := NewGuard(20999).Ensure(ctx, b); err != nil || repaired {
+				out, _ := exec.Command("iptables", "-S", b.Chain()).CombinedOutput()
+				raw, _ := exec.Command("iptables", "-t", "mangle", "-S", b.Chain()).CombinedOutput()
+				t.Errorf("Ensure on a whole guard = %v, %v; rules:\n%s%s", repaired, err, out, raw)
+			}
+		})
+	}
+}

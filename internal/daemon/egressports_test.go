@@ -12,7 +12,8 @@ import (
 // the units' labels, and picks up a changed list without being restarted: a sandbox recreated
 // under the same name keeps its gateway, and so this filter.
 func TestAHostedFilterCarriesTheDeclaredPortGrants(t *testing.T) {
-	d := &daemon{egressDir: t.TempDir(), egress: map[string]*egressProxy{}, egressPort: freePort(t)}
+	d := &daemon{egressDir: t.TempDir(), egress: map[string]*egressProxy{}, egressPort: freePort(t),
+		egressGuard: testGuard(&ipt{}, nil)}
 
 	unit := func(allow ...string) provider.Unit {
 		return provider.Unit{Sandbox: "sb", Service: "app", EgressGateway: "127.0.0.1", EgressAllow: allow}

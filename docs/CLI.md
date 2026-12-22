@@ -129,8 +129,8 @@ The daemon. It owns the ports `sbx env` prints, wakes a sandbox on connect and s
 | `--osb-pool IMAGE[=N]` | `$SBX_OSB_POOL`, else none | Keep N (default 8) warm sandboxes of this image. Repeatable |
 | `--osb-pool-freeze` | off | Freeze pool members while they wait; on firecracker, keep them paused in RAM |
 | `--osb-insecure-no-jailer` | off | Allow `--osb-addr` on firecracker with `SBX_FC_JAILER=off` |
-| `--vm-egress-allow CIDRS` | `$SBX_VM_EGRESS_ALLOW`, else none | Private ranges an egress filter the daemon hosts (microVM, or docker on Linux) may still reach |
-| `--fc-firewall MODE` | `$SBX_FC_FIREWALL`, else `managed` | `managed`: sbx closes the host to guests, microVM and docker egress bridge alike. `unmanaged`: your firewall does |
+| `--vm-egress-allow CIDRS` | `$SBX_VM_EGRESS_ALLOW`, else none | Private ranges an egress filter the daemon hosts (microVM, or docker on Linux) may still reach. Never opens the host's own addresses, `10.231.0.0/16` or `198.18.0.0/15` |
+| `--fc-firewall MODE` | `$SBX_FC_FIREWALL`, else `managed` | `managed`: sbx closes the host to guests, microVM and docker egress bridge alike. `unmanaged`: your firewall does. `sbx create` reads `SBX_FC_FIREWALL` from its own environment, so set it for every sbx process |
 
 `--connect-addr` and `--front` need `SBX_CONNECT_TOKEN`. Read [SECURITY.md](../SECURITY.md)
 before fronting a private address.
@@ -214,7 +214,7 @@ because its in-VM agent cannot signal end of input: copy the file in with `sbx c
 | `SBX_FC_JAILER_BINARY` | pinned download | Use this jailer binary instead |
 | `SBX_FC_JAILER` | on | `off` runs each Firecracker process without its jailer, as root. Development only; see SECURITY.md |
 | `SBX_FC_JAILER_UID_BASE` | `900000` | Start of the uid range jailed VMMs run as |
-| `SBX_FC_FIREWALL` | `managed` | Default for `serve --fc-firewall` |
+| `SBX_FC_FIREWALL` | `managed` | Default for `serve --fc-firewall`. `sbx create` and every other sbx process that guards a bridge read it too |
 | `SBX_VM_EGRESS_ALLOW` | none | Default for `serve --vm-egress-allow` |
 | `SBX_FC_KEEP_CONSOLES` | off | Directory to copy a removed VM's console log into (for CI) |
 | `SBX_KATA_FC_RUNTIMECLASS` | `kata-fc` | RuntimeClass that Kubernetes `--isolation firecracker` asks for |

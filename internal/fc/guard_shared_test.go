@@ -140,7 +140,8 @@ func TestGuardOperationsHoldTheCrossProcessLock(t *testing.T) {
 		"Install": func() error { return g.Install(ctx, b) },
 		"Ensure":  func() error { _, err := g.Ensure(ctx, b); return err },
 		"Sweep": func() error {
-			_, err := g.SweepEgress(ctx, netip.MustParsePrefix("198.18.0.0/15"), func(string) bool { return true })
+			g.Iface = noInterface
+			_, err := g.SweepEgress(ctx, netip.MustParsePrefix("198.18.0.0/15"))
 			return err
 		},
 		"Release": func() error { return g.Release(ctx, b) },
@@ -186,8 +187,10 @@ func TestSweepLeavesChainsOutsideSbxsBlock(t *testing.T) {
 	f.chains["SBX-EG198-18-1-1"] = []string{"-j DROP"}
 	f.chains["INPUT"] = append(f.chains["INPUT"], "-i br-x -j SBX-EG10-0-0-1")
 
-	removed, err := f.guard().SweepEgress(context.Background(), netip.MustParsePrefix("198.18.0.0/15"),
-		func(string) bool { return true })
+	g := f.guard()
+	g.Iface = noInterface
+
+	removed, err := g.SweepEgress(context.Background(), netip.MustParsePrefix("198.18.0.0/15"))
 	if err != nil {
 		t.Fatal(err)
 	}
