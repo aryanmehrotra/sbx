@@ -171,7 +171,7 @@ if want egress; then
 
     # And the other direction: a rule added with the CLI is what the API reports.
     if sbxc egress "$id" --allow api.github.com >/dev/null 2>&1 &&
-      curl -sf -H "OPEN-SANDBOX-API-KEY: $OSB_KEY" "$OSB_URL/v1/sandboxes/$id/networkpolicy" | grep -q 'api.github.com'; then
+      curl -sf -H "OPEN-SANDBOX-API-KEY: $OSB_KEY" "$OSB_URL/v1/sandboxes/$id/networkpolicy" | grep >/dev/null 'api.github.com'; then
       echo "    ok   a rule added with sbx egress shows up in GET networkpolicy"
     else
       ok=0; echo "    FAIL a rule added with sbx egress is not what the API reports"
@@ -263,10 +263,10 @@ if want mixed; then
 
   # Asleep means no container running - 0 B, not a paused process.
   n=0
-  while DOCKER_HOST="$OSB_DOCKER_HOST" docker ps --filter "label=sbx.sandbox=$pg" -q | grep -q . && [ "$n" -lt 90 ]; do
+  while DOCKER_HOST="$OSB_DOCKER_HOST" docker ps --filter "label=sbx.sandbox=$pg" -q | grep >/dev/null . && [ "$n" -lt 90 ]; do
     sleep 2; n=$((n + 2))
   done
-  if DOCKER_HOST="$OSB_DOCKER_HOST" docker ps --filter "label=sbx.sandbox=$pg" -q | grep -q .; then
+  if DOCKER_HOST="$OSB_DOCKER_HOST" docker ps --filter "label=sbx.sandbox=$pg" -q | grep >/dev/null .; then
     ok=0; echo "    FAIL $pg did not sleep within 90s of --idle $IDLE_SHORT"
   else
     echo "    ok   $pg slept to 0 B (no running container) after ${n}s"
@@ -319,7 +319,7 @@ if want expiry; then
     use expiry-gone -id "$rec" -within 60s -timeout 5m || ok=0
 
     h="$(sbxc history "$id" --json 2>&1)"
-    if printf '%s\n' "$h" | grep '"removed"' | grep -q '"actor":"expiry"'; then
+    if printf '%s\n' "$h" | grep '"removed"' | grep >/dev/null '"actor":"expiry"'; then
       echo "    ok   sbx history records the removal with actor expiry"
     else
       ok=0; echo "    FAIL no removed/expiry record in history:"; printf '%s\n' "$h" | tail -5 | sed 's/^/      /'
@@ -361,7 +361,7 @@ if want scope; then
     ok=0; echo "    FAIL $other changed: '$before' -> '$after'"
   fi
 
-  if sbxc history "$other" --json 2>/dev/null | grep -Eq '"event":"(sleep|slept|wake|woke|stopped|paused)"'; then
+  if sbxc history "$other" --json 2>/dev/null | grep -E >/dev/null '"event":"(sleep|slept|wake|woke|stopped|paused)"'; then
     ok=0; echo "    FAIL the scoped daemon recorded a wake or sleep of $other"
   else
     echo "    ok   history has no wake or sleep of $other"
@@ -375,7 +375,7 @@ if want pool; then
   head_ pool "--osb-pool: creates served from warm members, re-keyed; a volume goes cold"
   # `serve --help` is prose and names only some flags, so ask the flag parser: a flag this sbx
   # does not have is "not defined", one it has and was given no value "needs an argument".
-  if "$OSB_SBX" serve --osb-pool 2>&1 | grep -q 'flag provided but not defined'; then
+  if "$OSB_SBX" serve --osb-pool 2>&1 | grep >/dev/null 'flag provided but not defined'; then
     skip pool "this sbx has no --osb-pool"
   else
     pool_image="python:3.11-slim"

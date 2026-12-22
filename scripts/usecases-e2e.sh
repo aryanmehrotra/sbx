@@ -56,8 +56,8 @@ if want "doctor"; then
   case_ "doctor: before you rely on anything"
 
   out=$("$SBX" doctor 2>&1)
-  echo "$out" | grep -q 'docker' && ok "reports the provider" || bad "no provider line" "$out"
-  echo "$out" | grep -q 'isolation gvisor' && ok "reports the isolation tiers" || bad "no isolation line"
+  echo "$out" | grep >/dev/null 'docker' && ok "reports the provider" || bad "no provider line" "$out"
+  echo "$out" | grep >/dev/null 'isolation gvisor' && ok "reports the isolation tiers" || bad "no isolation line"
 
   # Machine-readable, because a script deciding whether to run should not scrape a table.
   "$SBX" doctor --json 2>/dev/null | python3 -c 'import json,sys; json.load(sys.stdin)' 2>/dev/null \
@@ -80,21 +80,21 @@ if want "branches"; then
   # exports, the seam that makes adoption cheap. The NAMES must be there; the values are
   # whatever this machine had free.
   env_out=$("$SBX" env "$name" --spec "$WORK/sandbox.json" 2>/dev/null)
-  echo "$env_out" | grep -q 'DATABASE_PORT=' && ok "env exports the declared variable" \
+  echo "$env_out" | grep >/dev/null 'DATABASE_PORT=' && ok "env exports the declared variable" \
     || bad "env has no DATABASE_PORT" "$env_out"
-  echo "$env_out" | grep -q '^export ' && ok "env is shell-evalable" || bad "env is not shell syntax"
+  echo "$env_out" | grep >/dev/null '^export ' && ok "env is shell-evalable" || bad "env is not shell syntax"
 
   eval "$env_out"
   [ -n "${DATABASE_PORT:-}" ] && ok "the port is a real value" || bad "DATABASE_PORT is empty"
 
   # The thing the whole product is: a client connects and it works.
-  if docker exec "sbx-$name-postgres" psql -U app -d app -tAc 'select 1' 2>/dev/null | grep -q 1; then
+  if docker exec "sbx-$name-postgres" psql -U app -d app -tAc 'select 1' 2>/dev/null | grep >/dev/null 1; then
     ok "the service actually serves"
   else
     bad "the service does not serve"
   fi
 
-  "$SBX" list 2>/dev/null | grep -q "$name" && ok "list shows it" || bad "list does not show it"
+  "$SBX" list 2>/dev/null | grep >/dev/null "$name" && ok "list shows it" || bad "list does not show it"
 fi
 
 # ── case 2: an agent, mid-task ────────────────────────────────────────────────
@@ -118,24 +118,24 @@ if want "agent"; then
   # The affordance that lets an agent add what the spec never declared.
   if "$SBX" add "$name" cache --image redis:7-alpine --port 6379 --health 'redis-cli ping' >/dev/null 2>&1; then
     ok "add a service mid-task"
-    "$SBX" list 2>/dev/null | grep -q cache && ok "the added service is listed" || bad "added service missing from list"
+    "$SBX" list 2>/dev/null | grep >/dev/null cache && ok "the added service is listed" || bad "added service missing from list"
   else
     bad "add failed"
   fi
 
   # exec, the way an agent runs anything inside.
-  "$SBX" exec "$name" postgres psql -U app -d app -tAc 'select 1' 2>/dev/null | grep -q 1 \
+  "$SBX" exec "$name" postgres psql -U app -d app -tAc 'select 1' 2>/dev/null | grep >/dev/null 1 \
     && ok "exec runs a command inside" || bad "exec failed"
 
   # exec -t must accept piped stdin rather than demanding a terminal.
-  echo 'select 1;' | "$SBX" exec -t "$name" postgres psql -U app -d app -tA 2>/dev/null | grep -q 1 \
+  echo 'select 1;' | "$SBX" exec -t "$name" postgres psql -U app -d app -tA 2>/dev/null | grep >/dev/null 1 \
     && ok "exec -t passes stdin through" || bad "exec -t did not pass stdin"
 
   "$SBX" logs "$name" --tail 5 >/dev/null 2>&1 && ok "logs are readable" || bad "logs failed"
 
   echo "hello" > "$WORK/f.txt"
   if "$SBX" cp "$name" postgres "$WORK/f.txt" :/tmp/f.txt >/dev/null 2>&1; then
-    "$SBX" exec "$name" postgres cat /tmp/f.txt 2>/dev/null | grep -q hello \
+    "$SBX" exec "$name" postgres cat /tmp/f.txt 2>/dev/null | grep >/dev/null hello \
       && ok "cp puts a file inside" || bad "cp copied nothing"
   else
     bad "cp failed"
@@ -269,7 +269,7 @@ if want "wake"; then
     # shellcheck disable=SC2086 # pg_host_args is a deliberate multi-word argument list
     if docker run --rm $pg_host_args -e PGPASSWORD=app \
          postgres:16-alpine psql -h "$pg_host" -p "$DATABASE_PORT" -U app -d app \
-         -tAc 'select v from w' 2>/dev/null | grep -q survives; then
+         -tAc 'select v from w' 2>/dev/null | grep >/dev/null survives; then
       cycles_ok=$((cycles_ok + 1))
     fi
 
@@ -333,7 +333,7 @@ if want "remote"; then
   # The narrow part of the capability, which the docs must not oversell: TLS is refused
   # rather than silently dialled without client certificates.
   err=$(DOCKER_HOST=https://docker.example.com:2376 "$SBX" list 2>&1)
-  echo "$err" | grep -qi 'TLS' \
+  echo "$err" | grep -i >/dev/null 'TLS' \
     && ok "a TLS endpoint is refused with a reason, not attempted" \
     || bad "https was not refused clearly" "$err"
 fi
@@ -417,7 +417,7 @@ DOCKER
 JSON
 
   out=$("$SBX" create "$TAG-b1" --spec "$WORK/build.json" 2>&1)
-  if echo "$out" | grep -q 'building'; then
+  if echo "$out" | grep >/dev/null 'building'; then
     ok "the first create builds"
   else
     bad "the first create did not build" "$out"
@@ -430,21 +430,21 @@ JSON
   sleep 3
 
   eval "$("$SBX" env "$TAG-b1" --spec "$WORK/build.json" 2>/dev/null)"
-  curl -sf -m 30 "http://127.0.0.1:${WEB_PORT:-0}/" 2>/dev/null | grep -q "marker-$TAG-v1" \
+  curl -sf -m 30 "http://127.0.0.1:${WEB_PORT:-0}/" 2>/dev/null | grep >/dev/null "marker-$TAG-v1" \
     && ok "it serves what the Dockerfile put there" \
     || bad "the built image did not serve its own content"
 
   # The whole point: same context, no build. Not "a faster build" - no build.
   "$SBX" rm "$TAG-b1" >/dev/null 2>&1
   out=$("$SBX" create "$TAG-b2" --spec "$WORK/build.json" 2>&1)
-  echo "$out" | grep -q 'cached' && ok "an unchanged context is a cache hit" \
+  echo "$out" | grep >/dev/null 'cached' && ok "an unchanged context is a cache hit" \
     || bad "an unchanged context rebuilt" "$out"
 
   # And the other half, or the cache would serve a stale image forever.
   sed -i.bak "s/marker-$TAG-v1/marker-$TAG-v2/" "$WORK/ctx/Dockerfile"
   "$SBX" rm "$TAG-b2" >/dev/null 2>&1
   out=$("$SBX" create "$TAG-b3" --spec "$WORK/build.json" 2>&1)
-  echo "$out" | grep -q 'building' && ok "a changed context rebuilds" \
+  echo "$out" | grep >/dev/null 'building' && ok "a changed context rebuilds" \
     || bad "a changed context was served from cache" "$out"
 
   # b3 was created after the daemon started, so the daemon needs a refresh tick to notice it.
@@ -549,11 +549,11 @@ JSON
   out=$("$SBX" create "$TAG-bh" --spec "$WORK/badhealth.json" 2>&1)
   took=$(( $(date +%s) - start ))
 
-  echo "$out" | grep -q 'cannot run in this image' \
+  echo "$out" | grep >/dev/null 'cannot run in this image' \
     && ok "it says the command cannot run in the image" \
     || bad "the failure does not explain itself" "$out"
 
-  echo "$out" | grep -q 'pg_isready' \
+  echo "$out" | grep >/dev/null 'pg_isready' \
     && ok "and names the command" || bad "the failing command is not named" "$out"
 
   # Under 30s is generous - it is about a second - and does not pin a timing the way a
@@ -576,7 +576,7 @@ if want "remembers"; then
   if "$SBX" create "$name" --template postgres >/dev/null 2>&1; then
     ok "create with --template"
 
-    ( cd "$WORK" && "$SBX" env "$name" 2>/dev/null | grep -q 'DATABASE_PORT=' ) \
+    ( cd "$WORK" && "$SBX" env "$name" 2>/dev/null | grep >/dev/null 'DATABASE_PORT=' ) \
       && ok "env with no flags, from a directory with no sandbox.json" \
       || bad "env could not resolve the spec it was created from"
 
@@ -586,7 +586,7 @@ if want "remembers"; then
     if ( cd "$WORK" && "$SBX" fork "$TAG-golden" "$TAG-child" >/dev/null 2>&1 ); then
       ok "fork with no flags"
 
-      ( cd "$WORK" && "$SBX" env "$TAG-child" 2>/dev/null | grep -q 'DATABASE_PORT=' ) \
+      ( cd "$WORK" && "$SBX" env "$TAG-child" 2>/dev/null | grep >/dev/null 'DATABASE_PORT=' ) \
         && ok "and the fork remembers it too" || bad "the fork did not inherit the spec"
 
       "$SBX" rm "$TAG-child" >/dev/null 2>&1
@@ -595,7 +595,7 @@ if want "remembers"; then
     fi
 
     # An explicit flag still wins over what was recorded.
-    "$SBX" env "$name" --template postgres 2>/dev/null | grep -q 'DATABASE_PORT=' \
+    "$SBX" env "$name" --template postgres 2>/dev/null | grep >/dev/null 'DATABASE_PORT=' \
       && ok "an explicit --template still wins" || bad "an explicit flag was ignored"
 
     "$SBX" rm "$name" >/dev/null 2>&1
@@ -631,7 +631,7 @@ JSON
   # The referenced variable is not set: this must refuse rather than start a database with
   # an empty password, which is a failure that looks like success.
   out=$("$SBX" validate "$WORK/dep/sandbox.json" 2>&1)
-  echo "$out" | grep -q 'UC_PW' \
+  echo "$out" | grep >/dev/null 'UC_PW' \
     && ok "an unset \${VAR} is refused, and named" || bad "an unset variable was accepted" "$out"
 
   # Order, not ports: postgres is created first even though "api" sorts before it.
@@ -645,7 +645,7 @@ JSON
     ok "a spec with depends_on and \${VAR} creates"
 
     # The point of the indirection: the value is in the environment, never in the file.
-    docker exec "sbx-$TAG-dep-postgres" printenv POSTGRES_PASSWORD 2>/dev/null | grep -q 'uc-secret' \
+    docker exec "sbx-$TAG-dep-postgres" printenv POSTGRES_PASSWORD 2>/dev/null | grep >/dev/null 'uc-secret' \
       && ok "the referenced value reached the container" || bad "the variable did not expand"
 
     grep -q 'uc-secret' "$WORK/dep/sandbox.json" \
@@ -673,12 +673,12 @@ if want "templates"; then
 
   list=$("$SBX" templates 2>/dev/null)
   for t in postgres nginx browser analytics web-stack; do
-    echo "$list" | grep -q "$t" && ok "template $t is offered" || bad "template $t is missing"
+    echo "$list" | grep >/dev/null "$t" && ok "template $t is offered" || bad "template $t is missing"
   done
 
   # Pinned, so the sandbox somebody creates today is the one CI tested - and dated, so the
   # staleness that pinning buys is visible rather than silent.
-  echo "$list" | grep -qE 'refreshed [0-9]{4}-[0-9]{2}-[0-9]{2}' \
+  echo "$list" | grep -E >/dev/null 'refreshed [0-9]{4}-[0-9]{2}-[0-9]{2}' \
     && ok "templates say when their images were pinned" \
     || bad "no refresh date in sbx templates" "$list"
 
@@ -694,16 +694,16 @@ if want "prewarm"; then
   # Everything is already present after the cases above, which is the case worth asserting:
   # a warm cache must pull nothing, or the CI step this exists for is not cheap.
   out=$("$SBX" prewarm 2>&1)
-  echo "$out" | grep -qE '^[0-9]+ pulled, [0-9]+ already present' \
+  echo "$out" | grep -E >/dev/null '^[0-9]+ pulled, [0-9]+ already present' \
     && ok "reports what it pulled and what it skipped" || bad "no summary line" "$out"
 
   # A spec, not just the templates - the shape CI actually uses.
   out=$("$SBX" prewarm --spec "$ROOT/examples/postgres/sandbox.json" 2>&1)
-  echo "$out" | grep -q 'postgres' && ok "--spec warms that spec's images" || bad "--spec warmed nothing" "$out"
+  echo "$out" | grep >/dev/null 'postgres' && ok "--spec warms that spec's images" || bad "--spec warmed nothing" "$out"
 
   # Twice in a row must be free the second time, or it is not a cache.
   out=$("$SBX" prewarm --spec "$ROOT/examples/postgres/sandbox.json" 2>&1)
-  echo "$out" | grep -q '^0 pulled' && ok "a warm cache pulls nothing" || bad "it re-pulled a present image" "$out"
+  echo "$out" | grep >/dev/null '^0 pulled' && ok "a warm cache pulls nothing" || bad "it re-pulled a present image" "$out"
 fi
 
 echo

@@ -178,7 +178,7 @@ checkpointed() {
   metrics | awk '/^zeropod_running\{/ && /probe-nginx/ { if ($NF == "0") found = 1 } END { exit !found }'
 }
 
-if ! metrics | grep -q '^zeropod_running'; then
+if ! metrics | grep >/dev/null '^zeropod_running'; then
   # Say what was actually found. "not exposed" could be a wrong port, a wrong path, TLS, or
   # a metric that simply is not there, and those need different fixes.
   say
