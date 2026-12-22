@@ -32,7 +32,8 @@ func TestTheFilterAReconcileStartsRefusesAClientOffItsBridge(t *testing.T) {
 	port := free.Addr().(*net.TCPAddr).Port
 	_ = free.Close()
 
-	d := &daemon{egress: map[string]*egressProxy{}, egressPort: port, egressDir: t.TempDir()}
+	d := &daemon{egress: map[string]*egressProxy{}, egressPort: port, egressDir: t.TempDir(),
+		egressGuard: testGuard(&ipt{}, nil)} // never this machine's firewall
 	d.reconcileEgress([]provider.Unit{{Sandbox: "sb", Service: "a", EgressGateway: "127.0.0.1"}})
 
 	t.Cleanup(func() {

@@ -36,6 +36,9 @@ func guardEgressBridge(gw string, door bool) {
 	}
 }
 
+// createGuard is what Create calls on a new bridge. A var for the same reason as ensureStartGuard.
+var createGuard = guardEgressBridge
+
 // ensureStartGuard is run before an existing container with an egress bridge is started. A var so
 // that a test can see the call without writing iptables.
 var ensureStartGuard = ensureEgressGuardOnStart

@@ -2,11 +2,14 @@ package provider
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/aryanmehrotra/sbx/internal/fc"
+	"github.com/aryanmehrotra/sbx/internal/spec"
 )
 
 // A container that is started again - after a reboot, or a wake with no daemon - has its bridge's
@@ -91,5 +94,97 @@ func TestInstallEgressBridgeGuardOpensNoPortForADenyBridge(t *testing.T) {
 	all := strings.Join(cmds, "\n")
 	if !strings.Contains(all, "-I INPUT 1 -i br-test") || strings.Contains(all, "-A SBX-EG198-18-9-1 -p tcp") || strings.Contains(all, "-t mangle -A SBX-EG198-18-9-1 -p tcp") {
 		t.Fatalf("commands:\n%s", all)
+	}
+}
+
+// Create guards the bridge before anything is on it, with a port only where a filter listens, and
+// labels a deny service so the daemon can repair and release that guard.
+func TestCreateGuardsTheBridgeBeforeTheContainerRuns(t *testing.T) {
+	old := createGuard
+	t.Cleanup(func() { createGuard = old })
+
+	for name, c := range map[string]struct {
+		svc  spec.Service
+		door bool
+	}{
+		"deny":     {svc: spec.Service{Image: "redis:7-alpine", Ports: []int{6379}, Egress: spec.EgressDeny}},
+		"filtered": {svc: spec.Service{Image: "redis:7-alpine", Ports: []int{6379}, EgressAllow: []string{"example.com"}}, door: true},
+	} {
+		_, record := fakeDocker(t, "127.0.0.1")
+
+		var doors []bool
+
+		createGuard = func(gw string, door bool) {
+			if _, err := os.Stat(record); err == nil {
+				t.Errorf("%s: guarded after the container ran", name)
+			}
+
+			if gw != "127.0.0.1" {
+				t.Errorf("%s: guarded %q", name, gw)
+			}
+
+			doors = append(doors, door)
+		}
+
+		d := newDocker(dockerEndpoint{Network: "unix", Address: "/nonexistent/docker.sock"})
+
+		if err := d.Create(context.Background(), "guarded", 3, 0, "db", c.svc,
+			[]Endpoint{{Host: "127.0.0.1", Port: 20061}}, t.TempDir(), IsolationContainer); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+
+		if !slices.Equal(doors, []bool{c.door}) {
+			t.Errorf("%s: guard doors %v, want [%v]", name, doors, c.door)
+		}
+
+		got, err := os.ReadFile(record)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+
+		labelled := hasPair(strings.Split(strings.TrimSpace(string(got)), "\n"), "--label", labelEgressDenyGateway+"=127.0.0.1")
+		if labelled == c.door {
+			t.Errorf("%s: deny label present=%v", name, labelled)
+		}
+	}
+}
+
+// A checkpoint resume is a start too.
+func TestResumeChecksTheBridgeGuardFirst(t *testing.T) {
+	old := ensureStartGuard
+	oldOS := hostOS
+	hostOS = "linux" // the guard call does not depend on where the test runs
+
+	t.Cleanup(func() { ensureStartGuard, hostOS = old, oldOS })
+
+	dir, _ := fakeDocker(t, "127.0.0.1")
+	script := "#!/bin/sh\ncase \"$1\" in info) echo true ;; start) : > " + filepath.Join(dir, "started") + " ;; esac\n"
+
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	d := dockerAgainst(t, &fakeEngine{labels: map[string]string{labelEgressDenyGateway: "198.18.4.1"}})
+	d.endpoint = dockerEndpoint{Network: "unix", Address: "/nonexistent/docker.sock"}
+
+	calls := 0
+	ensureStartGuard = func(string, bool) {
+		if _, err := os.Stat(filepath.Join(dir, "started")); err == nil {
+			t.Error("guarded after the start")
+		}
+
+		calls++
+	}
+
+	if err := d.Restore(context.Background(), "sbx-x-db", "cp"); err != nil {
+		if strings.Contains(err.Error(), "checkpoint") {
+			t.Skipf("no checkpoint on this host: %v", err)
+		}
+
+		t.Fatal(err)
+	}
+
+	if calls != 1 {
+		t.Fatalf("guard calls %d", calls)
 	}
 }

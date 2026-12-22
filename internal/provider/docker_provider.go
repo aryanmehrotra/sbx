@@ -394,7 +394,7 @@ func (d *dockerProvider) Create(_ context.Context, sandbox string, slot, _ int, 
 
 		// Denied egress is not denied the host: the bridge's gateway is an address of it. No
 		// filter, so the guard opens no port at all.
-		guardEgressBridge(denyGW, false)
+		createGuard(denyGW, false)
 	}
 
 	// The filter is ensured before asking whether the service exists, so that `sbx create` run
@@ -432,7 +432,7 @@ func (d *dockerProvider) Create(_ context.Context, sandbox string, slot, _ int, 
 		// Where it does, the host is closed to the bridge's guests now, before a container is
 		// on it (guardEgressBridge); the daemon re-checks it on every pass.
 		if hosted = bindable(gw); hosted == nil {
-			guardEgressBridge(gw, true)
+			createGuard(gw, true)
 		} else {
 			fs, err := d.ensureFilterContainer(sandbox, svc.DeclaredPolicy(),
 				egress.PortGrantsFromAllowList(svc.EgressAllow))
