@@ -154,30 +154,31 @@ func (e *HostBindChanged) Unwrap() error { return e.Err }
 // the one create also has: between this check and docker's own resolution, milliseconds.
 //
 // A container with no pin (every sandbox.json container) costs nothing but the inspect, and a
-// container that cannot be inspected is left to the start to report.
-func (d *dockerProvider) checkHostBinds(ctx context.Context, ref string) error {
+// container that cannot be inspected is left to the start to report. The inspected container is
+// returned, so that a start asks docker once.
+func (d *dockerProvider) checkHostBinds(ctx context.Context, ref string) (container, error) {
 	c, ok, err := d.api.inspect(ctx, ref)
 	if err != nil || !ok {
-		return nil
+		return container{}, nil
 	}
 
 	raw := c.Labels[labelHostBinds]
 	if raw == "" {
-		return nil
+		return c, nil
 	}
 
 	var hosts []string
 	if err := json.Unmarshal([]byte(raw), &hosts); err != nil {
-		return &HostBindChanged{Ref: ref, Path: raw, Err: fmt.Errorf("its pin is unreadable: %w", err)}
+		return c, &HostBindChanged{Ref: ref, Path: raw, Err: fmt.Errorf("its pin is unreadable: %w", err)}
 	}
 
 	for _, h := range hosts {
 		if err := unchangedDir(h); err != nil {
-			return withRef(err, ref)
+			return c, withRef(err, ref)
 		}
 	}
 
-	return nil
+	return c, nil
 }
 
 // unchangedDir reports whether p still resolves to exactly itself and is a directory.

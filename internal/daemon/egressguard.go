@@ -33,7 +33,10 @@ func (d *daemon) guardForEgress() *fc.Guard {
 		}
 
 		mode, err := fc.FirewallFromEnv(os.Getenv)
-		if err != nil || mode == fc.FirewallUnmanaged {
+		if err != nil {
+			// Not skipped: a typo must not read as "the operator owns the firewall".
+			logs.Default.Warn("", "", "%v; the egress guard is installed as if it were unset", err)
+		} else if mode == fc.FirewallUnmanaged {
 			return
 		}
 
@@ -50,14 +53,138 @@ func (d *daemon) guardForEgress() *fc.Guard {
 	return d.egressGuard
 }
 
-// installEgressGuard closes this host to the guests of the docker bridge whose gateway is gw,
-// except for the filter's port. It reports the bridge it guarded, or false when it guarded none.
+// egressGuard is the host guard of one docker egress bridge, tracked by gateway from the units
+// discovery finds: a hosted filter's, or a deny service's.
+type egressGuard struct {
+	sandbox string
+	door    bool      // some service on the bridge is filtered by a filter this daemon hosts
+	bridge  fc.Bridge // nil until an install succeeds, so a failed one is retried
+	checked time.Time // when the last install or Ensure was started
+}
+
+// planEgressGuards updates the tracked guards from what discovery found and returns the iptables
+// work to run once d.mu is released. Callers hold d.mu.
 //
-// A failure is logged as a warning and not a refusal: the sandbox is already running when its
-// filter is reconciled, and refusing here would stop no packet. The caller that needs the
-// guard (ZopDay's agent runner) checks for the chain before it starts work.
+// A guard is released only when its bridge is gone. A gateway missing from a pass says much less:
+// a recreate removes the container before it runs the new one, and a handover to "serve --only"
+// stops this daemon seeing units whose bridge is up and whose guests are running.
+func (d *daemon) planEgressGuards(found []provider.Unit, now time.Time) (ops []func()) {
+	wanted := map[string]*egressGuard{}
+
+	want := func(gw, sandbox string, door bool) {
+		w := wanted[gw]
+		if w == nil {
+			w = &egressGuard{sandbox: sandbox}
+			wanted[gw] = w
+		}
+
+		w.door = w.door || door
+	}
+
+	for _, u := range found {
+		if u.EgressBridge != "" {
+			continue // an sbx-owned bridge: the firecracker provider guards it
+		}
+
+		if u.EgressGateway != "" && u.EgressStat == "" {
+			want(u.EgressGateway, u.Sandbox, true)
+		}
+
+		if u.EgressDenyGateway != "" {
+			want(u.EgressDenyGateway, u.Sandbox, false)
+		}
+	}
+
+	// Chains left by bridges that went while nothing was watching. Before this pass's installs.
+	if now.Sub(d.egressSwept) >= egressGuardCheckEvery {
+		d.egressSwept = now
+		ops = append(ops, d.sweepOrphanEgressGuards)
+	}
+
+	if d.guards == nil {
+		d.guards = map[string]*egressGuard{}
+	}
+
+	for gw, w := range wanted {
+		s := d.guards[gw]
+
+		switch {
+		case s == nil:
+			d.guards[gw] = w
+		case w.door && !s.door: // a filtered service joined: install again, with the port
+			s.door, s.bridge, s.checked = true, nil, time.Time{}
+		}
+
+		d.guards[gw].sandbox = w.sandbox
+	}
+
+	for gw, s := range d.guards {
+		if _, ok := wanted[gw]; !ok {
+			gw, sandbox, b := gw, s.sandbox, s.bridge
+			ops = append(ops, func() { d.releaseIfGone(gw, sandbox, b) })
+		}
+
+		switch guardDecision(true, s.bridge != nil, s.checked, now) {
+		case guardEnsure:
+			s.checked = now
+			state, sandbox, b := s, s.sandbox, s.bridge
+			ops = append(ops, func() { d.setGuard(state, d.ensureEgressGuard(sandbox, b)) })
+		case guardInstall:
+			s.checked = now
+			state, sandbox, gateway, door := s, s.sandbox, gw, s.door
+			ops = append(ops, func() {
+				if b, ok := d.installGuard(sandbox, gateway, door); ok {
+					d.setGuard(state, b)
+				}
+			})
+		}
+	}
+
+	return ops
+}
+
+func (d *daemon) setGuard(s *egressGuard, b fc.Bridge) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	s.bridge = b
+}
+
+// releaseIfGone forgets and releases the guard of a gateway no unit asks for any more, once no
+// interface holds it. While one does, the guard stays and goes on being checked.
+func (d *daemon) releaseIfGone(gw, sandbox string, b fc.Bridge) {
+	g := d.guardForEgress()
+	if g != nil {
+		if _, err := g.Resolve(gw); !errors.Is(err, fc.ErrNoInterface) {
+			return
+		}
+	}
+
+	d.mu.Lock()
+	delete(d.guards, gw)
+	d.mu.Unlock()
+
+	d.guardWarnChanged(gw, "")
+
+	if b != nil {
+		d.releaseEgressGuard(sandbox, b)
+	}
+}
+
+// installEgressGuard is installGuard for a bridge with a filter behind it.
 func (d *daemon) installEgressGuard(sandbox, gw string) (fc.Bridge, bool) {
-	b, ok, warn := d.tryInstallEgressGuard(sandbox, gw)
+	return d.installGuard(sandbox, gw, true)
+}
+
+// installGuard closes this host to the guests of the docker bridge whose gateway is gw, except
+// for the filter's port when door is set. It reports the bridge it guarded, or false when it
+// guarded none.
+//
+// A failure is logged as a warning and not a refusal: the sandbox is already running when the
+// daemon reconciles it, and refusing here would stop no packet. The caller that needs the
+// guard (ZopDay's agent runner) checks for the chain before it starts work.
+func (d *daemon) installGuard(sandbox, gw string, door bool) (fc.Bridge, bool) {
+	b, ok, warn := d.tryInstallEgressGuard(sandbox, gw, door)
 	if warn != "" {
 		// A guard that cannot be installed is retried every egressGuardCheckEvery, and a failure
 		// that never goes away would otherwise log the same line twice a minute for as long as the
@@ -98,7 +225,7 @@ func (d *daemon) guardWarnChanged(gw, msg string) bool {
 
 // tryInstallEgressGuard is installEgressGuard's body: it returns the warning to log instead of
 // logging it.
-func (d *daemon) tryInstallEgressGuard(sandbox, gw string) (fc.Bridge, bool, string) {
+func (d *daemon) tryInstallEgressGuard(sandbox, gw string, door bool) (fc.Bridge, bool, string) {
 	// A loopback gateway is no bridge: a filter bound there (a test's) has no guests to close the
 	// host to, and guarding lo would cut the host off from itself.
 	if a, err := netip.ParseAddr(gw); err == nil && a.IsLoopback() {
@@ -112,9 +239,16 @@ func (d *daemon) tryInstallEgressGuard(sandbox, gw string) (fc.Bridge, bool, str
 
 	b, err := g.EgressBridgeFor(gw, provider.EgressBlock)
 	if err != nil {
+		// A deny service's bridge no interface here holds is inside docker's VM (Docker Desktop):
+		// there is no host side of it to close.
+		if !door && errors.Is(err, fc.ErrNoInterface) {
+			return nil, false, ""
+		}
+
 		return nil, false, fmt.Sprintf("egress guard: %v; the host is open to this sandbox's guests", err)
 	}
 
+	b.NoDoor = !door
 	iface := b.Iface
 
 	ctx, cancel := context.WithTimeout(context.Background(), egressGuardTimeout)
@@ -122,9 +256,9 @@ func (d *daemon) tryInstallEgressGuard(sandbox, gw string) (fc.Bridge, bool, str
 
 	if err := g.Install(ctx, b); err != nil {
 		if errors.Is(err, fc.ErrNoFirewall) {
-			return nil, false, fmt.Sprintf("egress guard: iptables is not on PATH, so this host's own "+
-				"addresses stay reachable from the sandbox. Install iptables, or close INPUT from %s yourself "+
-				"and set SBX_FC_FIREWALL=unmanaged", iface)
+			return nil, false, fmt.Sprintf("egress guard: %v, so this host's own addresses stay reachable "+
+				"from the sandbox. Install iptables, or close INPUT from %s yourself and set "+
+				"SBX_FC_FIREWALL=unmanaged", err, iface)
 		}
 
 		return nil, false, fmt.Sprintf("egress guard on %s: %v. Check `iptables -S %s` and "+
@@ -132,19 +266,26 @@ func (d *daemon) tryInstallEgressGuard(sandbox, gw string) (fc.Bridge, bool, str
 			iface, err, b.Chain(), b.Chain())
 	}
 
-	logs.Default.Info(sandbox, "", "egress guard on %s: host closed except %s:%d", iface, gw, g.Port)
+	except := ""
+	if door {
+		except = fmt.Sprintf(" except %s:%d", gw, g.Port)
+	}
 
-	// The guard is iptables, IPv4 only. A guest's kernel brings up an fe80:: address on its own and
-	// needs no route for it, so a host service bound to [::] is answered on the bridge's link-local
-	// address while docker leaves IPv6 on. Docker owns the bridge's sysctls, so this says so rather
-	// than turning it off. Read only.
-	if g.EgressIPv6On(b) {
-		logs.Default.Warn(sandbox, "", "egress guard on %s covers IPv4 only: IPv6 is enabled on the bridge, "+
-			"so a service the host binds to [::] answers its guests on the link-local address. "+
-			"Set net.ipv6.conf.%s.disable_ipv6=1 or bind that service to IPv4", iface, iface)
+	logs.Default.Info(sandbox, "", "egress guard on %s: host closed%s", iface, except)
+
+	// The chains are IPv4 only. A guest's kernel brings up an fe80:: address on its own, and a
+	// host service bound to [::] answers it, so IPv6 is turned off on the bridge.
+	if err := g.CloseIPv6(b); err != nil {
+		return b, true, ipv6Warning(iface, err)
 	}
 
 	return b, true, ""
+}
+
+func ipv6Warning(iface string, err error) string {
+	return fmt.Sprintf("egress guard on %s covers IPv4 only: %v, so a service the host binds to [::] answers "+
+		"its guests on the link-local address. Set net.ipv6.conf.%s.disable_ipv6=1 or bind that service to IPv4",
+		iface, err, iface)
 }
 
 // guardAction is what one reconcile does about a hosted docker filter's host guard.
@@ -183,12 +324,19 @@ func (d *daemon) ensureEgressGuard(sandbox string, b fc.Bridge) fc.Bridge {
 		return b
 	}
 
-	if iface, err := g.Resolve(b.Gateway()); err == nil && iface != b.Bridge() {
+	iface, rerr := g.Resolve(b.Gateway())
+	if errors.Is(rerr, fc.ErrNoInterface) {
+		return b // nothing to guard: hooking a name no interface has would only be swept away
+	}
+
+	if rerr == nil && iface != b.Bridge() {
 		// The new interface is hooked BEFORE the old one is released, so there is never a moment
 		// with no hook on the live bridge. The chain is shared (it is named by the gateway), and
 		// Release leaves a chain another bridge's hook still jumps to. If the install fails the old
 		// bridge stays recorded and the next check tries again.
-		nb, ok := d.installEgressGuard(sandbox, b.Gateway())
+		e, isEgress := b.(fc.EgressBridge)
+
+		nb, ok := d.installGuard(sandbox, b.Gateway(), !isEgress || !e.NoDoor)
 		if !ok {
 			return b
 		}
@@ -204,8 +352,15 @@ func (d *daemon) ensureEgressGuard(sandbox string, b fc.Bridge) fc.Bridge {
 	repaired, err := g.Ensure(ctx, b)
 
 	switch {
+	case errors.Is(err, fc.ErrIPv6On):
+		if warn := ipv6Warning(b.Bridge(), err); d.guardWarnChanged(b.Gateway(), warn) {
+			logs.Default.Warn(sandbox, "", "%s", warn)
+		}
 	case err != nil:
-		logs.Default.Warn(sandbox, "", "egress guard on %s could not be checked or repaired: %v", b.Bridge(), err)
+		warn := fmt.Sprintf("egress guard on %s could not be checked or repaired: %v", b.Bridge(), err)
+		if d.guardWarnChanged(b.Gateway(), warn) {
+			logs.Default.Warn(sandbox, "", "%s", warn)
+		}
 	case repaired:
 		logs.Default.Warn(sandbox, "", "egress guard on %s was missing a rule and has been put back", b.Bridge())
 	}
@@ -227,22 +382,22 @@ func (d *daemon) sweepOrphanEgressGuards() {
 	ctx, cancel := context.WithTimeout(context.Background(), egressGuardTimeout)
 	defer cancel()
 
-	removed, err := g.SweepEgress(ctx, provider.EgressBlock, func(gw string) bool {
-		_, rerr := g.Resolve(gw)
-		return rerr != nil
-	})
+	removed, err := g.SweepEgress(ctx, provider.EgressBlock)
 
 	for _, gw := range removed {
 		logs.Default.Info("", "", "egress guard: removed the chain of gone bridge %s", gw)
 	}
 
-	if err != nil && !errors.Is(err, fc.ErrNoFirewall) {
+	switch {
+	case err == nil:
+		d.guardWarnChanged("sweep", "")
+	case !errors.Is(err, fc.ErrNoFirewall) && d.guardWarnChanged("sweep", err.Error()):
 		logs.Default.Warn("", "", "egress guard sweep: %v", err)
 	}
 }
 
-// releaseEgressGuard removes the bridge's rules with its filter, so a host with no filtered
-// docker sandbox carries no rule of sbx's.
+// releaseEgressGuard removes a gone bridge's rules, so a host with no filtered or deny docker
+// sandbox carries no rule of sbx's.
 func (d *daemon) releaseEgressGuard(sandbox string, b fc.Bridge) {
 	g := d.guardForEgress()
 	if g == nil {

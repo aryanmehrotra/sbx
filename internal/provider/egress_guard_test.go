@@ -29,7 +29,7 @@ func TestInstallEgressBridgeGuardWritesRulesForSbxsBridgeAndRefusesOthers(t *tes
 
 	warn := func(m string) { warned = append(warned, m) }
 
-	installEgressBridgeGuard(g, "198.18.9.1", warn)
+	installEgressBridgeGuard(g, "198.18.9.1", true, warn)
 
 	if all := strings.Join(cmds, "\n"); !strings.Contains(all, "-I INPUT 1 -i br-test -j SBX-EG198-18-9-1") ||
 		!strings.Contains(all, "-t mangle -I PREROUTING 1 -i br-test -j SBX-EG198-18-9-1") {
@@ -42,7 +42,7 @@ func TestInstallEgressBridgeGuardWritesRulesForSbxsBridgeAndRefusesOthers(t *tes
 
 	cmds = nil
 
-	installEgressBridgeGuard(g, "172.17.0.1", warn)
+	installEgressBridgeGuard(g, "172.17.0.1", true, warn)
 
 	if len(cmds) != 0 || len(warned) != 1 {
 		t.Fatalf("a gateway outside sbx's block: commands %q, warnings %q", cmds, warned)
@@ -57,7 +57,7 @@ func TestInstallEgressBridgeGuardWarnsWhenIptablesFails(t *testing.T) {
 
 	var warned []string
 
-	installEgressBridgeGuard(g, "198.18.9.1", func(m string) { warned = append(warned, m) })
+	installEgressBridgeGuard(g, "198.18.9.1", true, func(m string) { warned = append(warned, m) })
 
 	if len(warned) != 1 || !strings.Contains(warned[0], "SBX-EG198-18-9-1") {
 		t.Fatalf("warnings = %q, want one naming the chain", warned)

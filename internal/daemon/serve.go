@@ -146,8 +146,12 @@ type daemon struct {
 	// egressGuard closes the host to the guests of the docker bridges whose filters this daemon
 	// hosts (guardForEgress); built once, nil when the operator manages the firewall.
 	egressGuardOnce sync.Once
-	egressSweepOnce sync.Once
 	egressGuard     *fc.Guard
+
+	// guards is the docker bridges' host guards by gateway, and egressSwept when orphan chains were
+	// last looked for (planEgressGuards). Both under mu.
+	guards      map[string]*egressGuard
+	egressSwept time.Time
 
 	// guardWarned is the last install failure logged per gateway (guardWarnChanged).
 	guardWarnMu sync.Mutex

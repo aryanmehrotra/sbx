@@ -3,10 +3,12 @@ package fc
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -125,7 +127,11 @@ func (f *fakeTables) run(_ context.Context, args ...string) (string, error) {
 		}
 	case "-D":
 		i := slices.Index(rules, rule)
-		if i < 0 {
+		if n, err := strconv.Atoi(rule); err == nil { // -D chain <position>
+			i = n - 1
+		}
+
+		if i < 0 || i >= len(rules) {
 			return "", missing
 		}
 
@@ -143,6 +149,9 @@ const noIPv6Root = "/nonexistent/sbx-test-proc-sys"
 func (f *fakeTables) guard() *Guard {
 	return &Guard{Run: f.run, Port: 20999, ProcSys: noIPv6Root, Sysctl: func(string, string) error { return nil }}
 }
+
+// noInterface is a host on which no interface holds the gateway.
+func noInterface(gw string) (string, error) { return "", fmt.Errorf("%w %s", ErrNoInterface, gw) }
 
 var guarded = []string{
 	"-m conntrack --ctstate ESTABLISHED,RELATED -j RETURN",
@@ -306,13 +315,13 @@ func TestABridgeIsGuardedBeforeItIsUpAndReleasedWithIt(t *testing.T) {
 		t.Fatalf("guard (%d), ipv6 off (%d) and bridge up (%d) out of order:\n%s", jump, v6, up, strings.Join(order, "\n"))
 	}
 
-	// A second VM on the bridge costs checks, never a write: six `-C`s while the guard is whole.
+	// A second VM on the bridge costs checks, never a write: one `-C` a rule and a hook.
 	before := len(tables.cmds)
 	if err := n.EnsureTap(context.Background(), Addr{Slot: 5, Index: 1}); err != nil {
 		t.Fatal(err)
 	}
 
-	if w := writes(tables.cmds[before:]); len(w) > 0 || len(tables.cmds)-before > 6 {
+	if w := writes(tables.cmds[before:]); len(w) > 0 || len(tables.cmds)-before > 10 {
 		t.Fatalf("EnsureTap on an existing bridge ran %q", tables.cmds[before:])
 	}
 

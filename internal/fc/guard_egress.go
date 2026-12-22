@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
-	"os"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -41,20 +41,12 @@ func (g *Guard) Resolve(gw string) (string, error) {
 	return IfaceFor(gw)
 }
 
-// EgressIPv6On reports whether IPv6 is enabled on b's bridge, read only. The guard is iptables
-// only: a guest kernel brings up an fe80:: address on its own, needing no route, and a host
-// service bound to [::] answers it. Docker owns the bridge's sysctls, so the guard does not turn
-// it off (see Ensure); it says so instead.
-func (g *Guard) EgressIPv6On(b Bridge) bool {
-	data, err := os.ReadFile(g.ipv6Path(b))
-
-	return err == nil && strings.TrimSpace(string(data)) == "0"
-}
-
-// OrphanChain is an SBX-EG chain found on the host: the gateway its name decodes to, and the
-// bridge its hook rules name ("" when no hook was found, so the chain was never reached).
+// OrphanChain is an SBX-EG chain found on the host: the gateway its name decodes to, and every
+// bridge its hook rules name (none when no hook was found, so the chain is never reached). There
+// can be more than one: docker renames a bridge it makes again on the same subnet.
 type OrphanChain struct {
-	GW, Iface string
+	GW     string
+	Ifaces []string
 }
 
 // EgressChainGateway decodes the gateway from an SBX-EG<a>-<b>-<c>-<d> chain name.
@@ -79,8 +71,8 @@ func EgressChainGateway(name string) (string, bool) {
 }
 
 // ParseEgressChains reads `iptables -S` output (any number of tables concatenated) for the
-// docker egress guard's chains: each `-N SBX-EG...` line, and the `-i <bridge> -j SBX-EG...` hook
-// that names the bridge. A chain whose name does not decode is not sbx's and is ignored.
+// docker egress guard's chains: each `-N SBX-EG...` line, and every `-i <bridge> -j SBX-EG...`
+// hook. A chain whose name does not decode is not sbx's and is ignored.
 func ParseEgressChains(out string) []OrphanChain {
 	byChain := map[string]*OrphanChain{}
 
@@ -121,17 +113,17 @@ func ParseEgressChains(out string) []OrphanChain {
 			}
 		}
 
-		if c := get(jump); c != nil && iface != "" && len(f) > 0 && f[0] == "-A" {
-			c.Iface = iface
+		if c := get(jump); c != nil && iface != "" && len(f) > 0 && f[0] == "-A" && !slices.Contains(c.Ifaces, iface) {
+			c.Ifaces = append(c.Ifaces, iface)
 		}
 	}
 
-	out2 := make([]OrphanChain, 0, len(order))
+	found := make([]OrphanChain, 0, len(order))
 	for _, n := range order {
-		out2 = append(out2, *byChain[n])
+		found = append(found, *byChain[n])
 	}
 
-	return out2
+	return found
 }
 
 // EgressChains lists the docker egress guard's chains in the filter and mangle tables.
@@ -159,38 +151,18 @@ func (g *Guard) egressChains(ctx context.Context) ([]OrphanChain, error) {
 		all = append(all, out)
 	}
 
-	merged := map[string]OrphanChain{}
-
-	var order []string
-
-	for _, c := range ParseEgressChains(strings.Join(all, "\n")) {
-		if prev, ok := merged[c.GW]; ok {
-			if prev.Iface == "" {
-				prev.Iface = c.Iface
-				merged[c.GW] = prev
-			}
-
-			continue
-		}
-
-		merged[c.GW] = c
-		order = append(order, c.GW)
-	}
-
-	out := make([]OrphanChain, 0, len(order))
-	for _, gw := range order {
-		out = append(out, merged[gw])
-	}
-
-	return out, nil
+	// One pass over both tables' listings: a chain has one name in each, so its hooks union.
+	return ParseEgressChains(strings.Join(all, "\n")), nil
 }
 
-// SweepEgress removes the chains of docker egress bridges that are gone, and returns the gateways
-// it cleared. gone reports whether no interface holds a gateway. Only a chain whose gateway is
-// inside block (sbx's own egress block) is looked at: a name that merely decodes, SBX-EG10-0-0-1,
-// is not a bridge sbx made. The whole sweep - the listing and every release - holds the
-// cross-process lock once, so a create installing a guard cannot slip between them.
-func (g *Guard) SweepEgress(ctx context.Context, block netip.Prefix, gone func(gw string) bool) ([]string, error) {
+// SweepEgress removes what is left of docker egress bridges that are gone, and returns the
+// gateways it cleared. A gateway no interface holds (ErrNoInterface, never a failure to look)
+// loses its chain and every hook to it; one that is held keeps its chain and loses only the hooks
+// of other interfaces, the names the bridge had before. Only a chain whose gateway is inside block
+// (sbx's own egress block) is looked at: a name that merely decodes, SBX-EG10-0-0-1, is not a
+// bridge sbx made. The whole sweep - the listing and every release - holds the cross-process lock
+// once, so a create installing a guard cannot slip between them.
+func (g *Guard) SweepEgress(ctx context.Context, block netip.Prefix) ([]string, error) {
 	var removed []string
 
 	err := g.locked(ctx, func() error {
@@ -202,16 +174,39 @@ func (g *Guard) SweepEgress(ctx context.Context, block netip.Prefix, gone func(g
 		var errs []error
 
 		for _, c := range chains {
-			if a, perr := netip.ParseAddr(c.GW); perr != nil || !block.Contains(a) || !gone(c.GW) {
+			if a, perr := netip.ParseAddr(c.GW); perr != nil || !block.Contains(a) {
 				continue
 			}
 
-			if err := g.release(ctx, EgressBridge{Iface: c.Iface, GW: c.GW}); err != nil {
-				errs = append(errs, fmt.Errorf("gone bridge %s: %w", c.GW, err))
+			cur, rerr := g.Resolve(c.GW)
+			gone := errors.Is(rerr, ErrNoInterface)
+
+			if rerr != nil && !gone {
+				errs = append(errs, fmt.Errorf("looking for the bridge of %s: %w", c.GW, rerr))
 				continue
 			}
 
-			removed = append(removed, c.GW)
+			ifaces := c.Ifaces
+			if gone && len(ifaces) == 0 {
+				ifaces = []string{""} // a chain nothing jumps to: only the chain to remove
+			}
+
+			failed := false
+
+			for _, i := range ifaces {
+				if !gone && i == cur {
+					continue
+				}
+
+				if err := g.release(ctx, EgressBridge{Iface: i, GW: c.GW}); err != nil {
+					errs = append(errs, fmt.Errorf("gone bridge %s: %w", c.GW, err))
+					failed = true
+				}
+			}
+
+			if gone && !failed {
+				removed = append(removed, c.GW)
+			}
 		}
 
 		return errors.Join(errs...)

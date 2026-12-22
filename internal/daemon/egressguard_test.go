@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/netip"
 	"slices"
 	"strings"
@@ -129,7 +130,7 @@ func testGuard(i *ipt, ifaces map[string]string) *fc.Guard {
 				return n, nil
 			}
 
-			return "", errors.New("no interface holds " + gw)
+			return "", fmt.Errorf("%w %s", fc.ErrNoInterface, gw)
 		}}
 }
 

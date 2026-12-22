@@ -58,6 +58,9 @@ import (
 // on every wake and every daemon reconcile, so a rule flushed by hand, or by a firewall reload,
 // is put back within one refresh interval rather than staying gone until the sandbox is recreated.
 //
+// On a docker egress bridge the mangle chain also drops, first, anything whose source is not in the
+// bridge's /24: the hosted filter trusts the source address to say which sandbox is asking.
+//
 // IPv6 is closed by disabling it on the bridge: a guest kernel brings up an fe80:: address on its
 // own, and the host's bridge would answer it with every service bound to [::]. It is checked with
 // the rest - Ensure reads disable_ipv6 back and re-asserts it, and a bridge where it cannot be made
@@ -90,16 +93,42 @@ type Guard struct {
 }
 
 // ErrNoFirewall is a host without iptables: nothing can be installed, and the warning stands.
-var ErrNoFirewall = errors.New("iptables is not on PATH")
+var ErrNoFirewall = errors.New("iptables was not found on PATH, in /usr/sbin or in /sbin")
+
+// ErrNoInterface is a gateway no interface on this host holds: the bridge is gone. It is returned
+// only when every interface's addresses could be read, so it never stands for "could not look".
+var ErrNoInterface = errors.New("no interface on this host holds the gateway")
+
+// ErrIPv6On is a bridge whose IPv6 could not be turned off.
+var ErrIPv6On = errors.New("IPv6 could not be turned off")
+
+// sbinDirs are where iptables is looked for when PATH lacks it: a non-root user's PATH usually
+// has neither, and "install iptables" is the wrong advice on a host that has it.
+var sbinDirs = []string{"/usr/sbin", "/sbin"}
+
+// findIptables is iptables on PATH, else in sbinDirs.
+func findIptables() (string, error) {
+	if bin, err := exec.LookPath("iptables"); err == nil {
+		return bin, nil
+	}
+
+	for _, d := range sbinDirs {
+		if bin, err := exec.LookPath(filepath.Join(d, "iptables")); err == nil {
+			return bin, nil
+		}
+	}
+
+	return "", ErrNoFirewall
+}
 
 // NewGuard runs the real iptables, waiting for the xtables lock rather than failing on it.
 func NewGuard(port int) *Guard {
 	return &Guard{
 		Port: port,
 		Run: func(ctx context.Context, args ...string) (string, error) {
-			bin, err := exec.LookPath("iptables")
+			bin, err := findIptables()
 			if err != nil {
-				return "", ErrNoFirewall
+				return "", err
 			}
 
 			out, err := exec.CommandContext(ctx, bin, append([]string{"-w"}, args...)...).CombinedOutput()
@@ -144,6 +173,12 @@ func (a Addr) Unrouted() bool { return true }
 // chain drops what the guest starts before docker's DNAT, and INPUT drops what reaches the host.
 type EgressBridge struct {
 	Iface, GW string
+
+	// NoDoor is a bridge with no filter behind it (every service on it declares egress deny):
+	// the guard opens no port to the host at all. A chain that already has the filter's port
+	// keeps it (install), because a deny service and a filtered one of the same sandbox share
+	// the bridge, and whichever was made second must not close the other's door.
+	NoDoor bool
 }
 
 func (b EgressBridge) Bridge() string  { return b.Iface }
@@ -195,9 +230,12 @@ func IfaceFor(gw string) (string, error) {
 		return "", err
 	}
 
+	var unread error
+
 	for _, i := range ifaces {
 		addrs, err := i.Addrs()
 		if err != nil {
+			unread = fmt.Errorf("reading the addresses of %s: %w", i.Name, err)
 			continue
 		}
 
@@ -208,7 +246,11 @@ func IfaceFor(gw string) (string, error) {
 		}
 	}
 
-	return "", fmt.Errorf("no interface on this host holds %s", gw)
+	if unread != nil {
+		return "", unread
+	}
+
+	return "", fmt.Errorf("%w %s", ErrNoInterface, gw)
 }
 
 // share is one table's part of the guard: a chain of the guard's own, and the rules at the top of
@@ -260,6 +302,12 @@ func (g *Guard) shares(a Bridge) []share {
 		s[0].hooks = s[0].hooks[2:]
 	}
 
+	if e, ok := a.(EgressBridge); ok && e.NoDoor {
+		for i := range s {
+			s[i].rules = slices.DeleteFunc(s[i].rules, func(r []string) bool { return slices.Contains(r, "--dport") })
+		}
+	}
+
 	// Traffic between the sandbox's own services. With br_netfilter a bridged frame is seen by
 	// PREROUTING too, and the final DROP would cut service-to-service traffic. iptables takes one
 	// -d per rule, so "the subnet except the gateway" is two rules in this order: the gateway is
@@ -270,9 +318,25 @@ func (g *Guard) shares(a Bridge) []share {
 		s[0].rules = slices.Concat(s[0].rules[:last],
 			[][]string{{"-d", gw, "-j", "DROP"}, {"-d", p.Peers(), "-j", "RETURN"}},
 			s[0].rules[last:])
+		// First, before replies: a guest may hold NET_RAW or add itself an address.
+		s[0].rules = slices.Concat([][]string{{"!", "-s", p.Peers(), "-j", "DROP"}}, s[0].rules)
 	}
 
 	return s
+}
+
+// CloseIPv6 turns IPv6 off on a's bridge when it is on, and writes nothing when it is already off
+// or the kernel has none. The error wraps ErrIPv6On.
+func (g *Guard) CloseIPv6(a Bridge) error {
+	if off, err := g.IPv6Off(a); err == nil && off {
+		return nil
+	}
+
+	if err := g.NoIPv6(a); err != nil {
+		return fmt.Errorf("%w on %s: %w", ErrIPv6On, a.Bridge(), err)
+	}
+
+	return nil
 }
 
 // ipt runs iptables against table ("" is filter).
@@ -370,6 +434,11 @@ func (g *Guard) install(ctx context.Context, a Bridge) error {
 		return fmt.Errorf("no chain name for gateway %q: only an IPv4 gateway can be guarded", a.Gateway())
 	}
 
+	if e, ok := a.(EgressBridge); ok && e.NoDoor && g.hasDoor(ctx, e) {
+		e.NoDoor = false // another service's filter: see EgressBridge.NoDoor
+		a = e
+	}
+
 	shares := g.shares(a)
 
 	// A chain of this name that is not whole and names another gateway is somebody else's (or a
@@ -385,33 +454,62 @@ func (g *Guard) install(ctx context.Context, a Bridge) error {
 		}
 	}
 
+	// A chain something already jumps to is live: it is never flushed (an empty chain returns
+	// everything), and a failure below leaves what stands rather than releasing it.
+	used := make([]bool, len(shares))
+	live := false
+
+	for i, s := range shares {
+		u, err := g.referenced(ctx, s.table, chain)
+		if err != nil {
+			return err
+		}
+
+		used[i], live = u, live || u
+	}
+
+	undo := func(err error) error {
+		if live {
+			return err
+		}
+
+		return errors.Join(err, g.release(ctx, a))
+	}
+
 	// Every chain filled before anything jumps to one: a jump to a chain still being written
 	// would be a moment with the rules half there.
-	for _, s := range shares {
+	for i, s := range shares {
 		if err := g.ipt(ctx, s.table, "-N", chain); err != nil {
 			if errors.Is(err, ErrNoFirewall) {
 				return err
 			}
 
-			// Left by a bridge deleted without sbx: reuse the name, rebuild the contents.
+			// Left by a bridge deleted without sbx, or standing: reuse the name.
 			if lerr := g.ipt(ctx, s.table, "-n", "-L", chain); lerr != nil {
-				return errors.Join(err, g.release(ctx, a))
+				return undo(err)
 			}
 
-			// Already whole - a repair after a hook went missing: left alone, because flushing a
-			// chain something still jumps to would open the bridge for as long as it is empty.
+			// Already whole - a repair after a hook went missing: left alone.
 			if g.holds(ctx, s, chain) {
+				continue
+			}
+
+			if used[i] {
+				if err := g.replace(ctx, s, chain); err != nil {
+					return err
+				}
+
 				continue
 			}
 		}
 
 		if err := g.ipt(ctx, s.table, "-F", chain); err != nil {
-			return errors.Join(err, g.release(ctx, a))
+			return undo(err)
 		}
 
 		for _, r := range s.rules {
 			if err := g.ipt(ctx, s.table, append([]string{"-A", chain}, r...)...); err != nil {
-				return errors.Join(err, g.release(ctx, a))
+				return undo(err)
 			}
 		}
 	}
@@ -423,12 +521,49 @@ func (g *Guard) install(ctx context.Context, a Bridge) error {
 			}
 
 			if err := g.ipt(ctx, s.table, append([]string{"-I", h[0], "1"}, h[1:]...)...); err != nil {
-				return errors.Join(err, g.release(ctx, a))
+				return undo(err)
 			}
 		}
 	}
 
 	return nil
+}
+
+// replace rewrites a chain that traffic is going through, without a moment when it lets more
+// through than before or after: the new rules go in above the old ones, the final DROP first, so
+// the chain is closed until the rules above it are back, and the old rules below are then
+// unreachable and deleted.
+func (g *Guard) replace(ctx context.Context, s share, chain string) error {
+	for i := len(s.rules) - 1; i >= 0; i-- {
+		if err := g.ipt(ctx, s.table, append([]string{"-I", chain, "1"}, s.rules[i]...)...); err != nil {
+			return err
+		}
+	}
+
+	below := strconv.Itoa(len(s.rules) + 1)
+
+	for range 64 {
+		if g.ipt(ctx, s.table, "-D", chain, below) != nil {
+			break // no rule left there
+		}
+	}
+
+	return nil
+}
+
+// hasDoor reports whether a's chains already let the guests reach the filter's port.
+func (g *Guard) hasDoor(ctx context.Context, a EgressBridge) bool {
+	a.NoDoor = false
+
+	for _, s := range g.shares(a) {
+		for _, r := range s.rules {
+			if slices.Contains(r, "--dport") && g.ipt(ctx, s.table, append([]string{"-C", a.Chain()}, r...)...) == nil {
+				return true
+			}
+		}
+	}
+
+	return false
 }
 
 // Release removes the bridge's rules and chains from every table. Idempotent: a bridge that
@@ -520,13 +655,11 @@ func (g *Guard) referenced(ctx context.Context, table, chain string) (bool, erro
 	return false, nil
 }
 
-// Available is nil where Install can run: iptables is on PATH.
+// Available is nil where Install can run: iptables was found.
 func Available() error {
-	if _, err := exec.LookPath("iptables"); err != nil {
-		return ErrNoFirewall
-	}
+	_, err := findIptables()
 
-	return nil
+	return err
 }
 
 // foreignGateway is the first destination (-d) the chain's rules name that is not gw, or "". A
@@ -576,11 +709,11 @@ func (g *Guard) holds(ctx context.Context, s share, chain string) bool {
 // checks and no write. Called on every wake and every daemon reconcile, so a rule flushed by hand
 // is gone for one refresh interval at most, not until the sandbox is recreated.
 //
-// What it checks is what a flush removes: each hook, and each chain's final DROP. A rule edited
-// out of the middle of a chain by hand is not looked for; an `iptables -F` of either table is.
-// And the IPv6 half: the bridge's disable_ipv6, which a sysctl reload or a network manager can
-// set back to 0, is read and - if it is not 1 - written and read back. Either half that cannot be
-// put back is an error, which the caller refuses the VM on.
+// It checks each hook and every rule of each chain (not their order), so a rule missing from a
+// chain made by an older sbx is put back too. And the IPv6 half: the bridge's disable_ipv6, which
+// a sysctl reload or a network manager can set back to 0, is read and - if it is not 1 - written
+// and read back. Either half that cannot be put back is an error; a microVM's caller refuses the
+// VM on it.
 func (g *Guard) Ensure(ctx context.Context, a Bridge) (repaired bool, err error) {
 	err = g.locked(ctx, func() error {
 		repaired, err = g.ensure(ctx, a)
@@ -596,34 +729,30 @@ func (g *Guard) ensure(ctx context.Context, a Bridge) (repaired bool, err error)
 		return false, err
 	}
 
-	// A docker bridge's IPv6 is docker's to set (`--ipv6` on the network), not the guard's: writing
-	// its disable_ipv6 would change an interface docker owns, every 30 s, and report a repair that
-	// was never a removal. The guard is IPv4 only, and a guest's link-local fe80:: needs no route, so a
-	// host service on [::] stays reachable while IPv6 is on; the daemon warns (EgressIPv6On).
-	if !a.Unrouted() {
-		if !tables {
-			return true, g.install(ctx, a)
-		}
-
-		return false, nil
-	}
-
 	v6off, _ := g.IPv6Off(a) // unreadable is not off: NoIPv6 below says why
 	if tables && v6off {
 		return false, nil
 	}
 
+	var errs []error
+
 	if !v6off {
 		if err := g.NoIPv6(a); err != nil {
-			return true, fmt.Errorf("turning IPv6 off on %s again: %w", a.Bridge(), err)
+			errs = append(errs, fmt.Errorf("%w on %s: %w", ErrIPv6On, a.Bridge(), err))
+
+			// A microVM is refused on it, so nothing more is written for it. A docker
+			// bridge's containers are running either way: its IPv4 half is still repaired.
+			if a.Unrouted() {
+				return true, errors.Join(errs...)
+			}
 		}
 	}
 
 	if !tables {
-		return true, g.install(ctx, a)
+		errs = append(errs, g.install(ctx, a))
 	}
 
-	return true, nil
+	return true, errors.Join(errs...)
 }
 
 // Whole reports whether a's guard is in place, by the checks Ensure makes, and writes nothing:
@@ -641,10 +770,6 @@ func (g *Guard) whole(ctx context.Context, a Bridge) (bool, error) {
 		return false, err
 	}
 
-	if !a.Unrouted() {
-		return true, nil // docker owns its bridge's IPv6; see Ensure
-	}
-
 	return g.IPv6Off(a)
 }
 
@@ -653,7 +778,11 @@ func (g *Guard) tablesWhole(ctx context.Context, a Bridge) (bool, error) {
 	chain := a.Chain()
 
 	for _, s := range g.shares(a) {
-		checks := [][]string{{"-C", chain, "-j", "DROP"}}
+		var checks [][]string
+		for _, r := range s.rules {
+			checks = append(checks, append([]string{"-C", chain}, r...))
+		}
+
 		for _, h := range s.hooks {
 			checks = append(checks, append([]string{"-C"}, h...))
 		}
