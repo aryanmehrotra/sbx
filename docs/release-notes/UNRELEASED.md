@@ -23,9 +23,12 @@ At release time, Breaking and Changed become the note's "Before you upgrade", Ad
 ## Breaking
 
 - `sbx serve` on native docker now closes the host to a filtered sandbox and refuses private ranges in its filter; open a range with `--vm-egress-allow`.
+- `--vm-egress-allow` no longer opens `10.231.0.0/16` or `198.18.0.0/15` to a filtered sandbox.
 
 ## Added
 
 ## Changed
 
 ## Fixed
+
+- Egress deny CIDRs now also block the same IPv4 address written as NAT64 or 6to4.
