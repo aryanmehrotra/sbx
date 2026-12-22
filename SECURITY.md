@@ -100,7 +100,9 @@ A VMM (virtual machine monitor) is the host process that runs one VM; here it is
   whose source is outside its own `/24` are dropped.
 - The guard is installed when the bridge is created, before a container is on it. It is checked
   again before sbx starts an existing container (as root or with `CAP_NET_ADMIN`), and by the daemon
-  every 30 s, which also retries a failed install. The daemon removes it once the bridge is gone,
+  every 30 s, which also retries a failed install and rewrites a chain whose rules are missing,
+  extra or out of order. The check before a start is for docker only: do not rely on it with podman.
+  A bridge sbx has just made takes no filter port from a chain an older bridge left behind. The daemon removes it once the bridge is gone,
   not when a container is only missing from one discovery pass, and sweeps the chains of bridges
   that no longer exist. A deny service created by an earlier sbx carries no label, so the daemon
   finds it only while it is running.
@@ -124,10 +126,12 @@ A VMM (virtual machine monitor) is the host process that runs one VM; here it is
 - A filter the daemon hosts serves only clients inside its own bridge's `/24`. It also refuses
   private ranges (RFC 1918, CGNAT, ULA), `168.63.129.16`, `192.0.0.0/24`, the local NAT64 prefix
   `64:ff9b:1::/48`, a NAT64 or 6to4 address whose embedded IPv4 is refused, every subnet a host
-  interface is on, and sbx's own `198.18.0.0/15`, docker's as well as a microVM's. An allowed name
-  that resolves to such an address is refused at dial time. Only the operator opens a private range,
-  with `sbx serve --vm-egress-allow <CIDR,...>`; that never opens the host's own addresses.
-- Every filter, hosted or container, refuses an IPv6 address literal that carries a zone.
+  interface is on, sbx's docker block `198.18.0.0/15` and the microVMs' `10.231.0.0/16`. An allowed
+  name that resolves to such an address is refused at dial time. Only the operator opens a private
+  range, with `sbx serve --vm-egress-allow <CIDR,...>`; that never opens the host's own addresses
+  or those two blocks.
+- Every filter, hosted or container, refuses an IPv6 address literal that carries a zone, and
+  applies a policy's deny CIDRs to the IPv4 address inside a NAT64 or 6to4 one.
 - The filter's control port (`sbx-egress:20998`) is reachable from the workload, so every path
   on it, the activity reading included, needs the per-filter token the daemon holds.
 - A spec is executable: it names images, commands (`health`, `init`) and host files to mount.

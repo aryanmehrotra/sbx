@@ -73,20 +73,20 @@ var Private = []netip.Prefix{
 	netip.MustParsePrefix("fc00::/7"),
 }
 
-// VMRefuse is the Filter.Refuse for a microVM's filter. It refuses everything OnThisHost(plan)
-// does - never widened: the host, its loopback and every guest - and, unless widen names it,
+// VMRefuse is the Filter.Refuse for a filter the daemon hosts. It refuses everything
+// OnThisHost(plans...) does - never widened: the host, its loopback and every guest - and, unless widen names it,
 // every Private address and every address on the prefix of one of the host's interfaces (its
 // LAN, its VPC subnet, a docker bridge's containers), none of which a guest on its no-NAT bridge
 // could reach on its own.
 //
 // widen is the operator's (sbx serve --vm-egress-allow), not the sandbox's: a sandbox's policy
 // is written by its API caller, and cannot open any of this.
-func VMRefuse(plan netip.Prefix, widen []netip.Prefix) func(netip.Addr) bool {
-	return vmRefuse(net.InterfaceAddrs, plan, widen)
+func VMRefuse(widen []netip.Prefix, plans ...netip.Prefix) func(netip.Addr) bool {
+	return vmRefuse(net.InterfaceAddrs, widen, plans...)
 }
 
-func vmRefuse(addrs func() ([]net.Addr, error), plan netip.Prefix, widen []netip.Prefix) func(netip.Addr) bool {
-	host := onThisHost(addrs, []netip.Prefix{plan})
+func vmRefuse(addrs func() ([]net.Addr, error), widen []netip.Prefix, plans ...netip.Prefix) func(netip.Addr) bool {
+	host := onThisHost(addrs, plans)
 
 	return func(a netip.Addr) bool {
 		a = a.Unmap().WithZone("")

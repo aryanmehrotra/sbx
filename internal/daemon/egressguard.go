@@ -19,7 +19,7 @@ import (
 // check is a handful of iptables processes, so it is throttled rather than run every tick.
 const egressGuardCheckEvery = 30 * time.Second
 
-// egressGuardTimeout bounds one install, check or release: iptables waits for the xtables lock
+// egressGuardTimeout bounds one pass's install, check or release: iptables waits for the xtables lock
 // (-w), and a host whose lock is held for minutes must not hold up the next discovery pass.
 const egressGuardTimeout = 20 * time.Second
 
@@ -68,7 +68,7 @@ type egressGuard struct {
 // A guard is released only when its bridge is gone. A gateway missing from a pass says much less:
 // a recreate removes the container before it runs the new one, and a handover to "serve --only"
 // stops this daemon seeing units whose bridge is up and whose guests are running.
-func (d *daemon) planEgressGuards(found []provider.Unit, now time.Time) (ops []func()) {
+func (d *daemon) planEgressGuards(found []provider.Unit, now time.Time) (ops []func(context.Context)) {
 	wanted := map[string]*egressGuard{}
 
 	want := func(gw, sandbox string, door bool) {
@@ -98,7 +98,7 @@ func (d *daemon) planEgressGuards(found []provider.Unit, now time.Time) (ops []f
 	// Chains left by bridges that went while nothing was watching. Before this pass's installs.
 	if now.Sub(d.egressSwept) >= egressGuardCheckEvery {
 		d.egressSwept = now
-		ops = append(ops, d.sweepOrphanEgressGuards)
+		ops = append(ops, d.guardOp(func() { d.egressSwept = time.Time{} }, d.sweepOrphanEgressGuards))
 	}
 
 	if d.guards == nil {
@@ -119,40 +119,88 @@ func (d *daemon) planEgressGuards(found []provider.Unit, now time.Time) (ops []f
 	}
 
 	for gw, s := range d.guards {
-		if _, ok := wanted[gw]; !ok {
+		w := wanted[gw]
+		if w == nil {
 			gw, sandbox, b := gw, s.sandbox, s.bridge
-			ops = append(ops, func() { d.releaseIfGone(gw, sandbox, b) })
+			ops = append(ops, d.guardOp(func() {}, func(ctx context.Context) { d.releaseIfGone(ctx, gw, sandbox, b) }))
 		}
 
 		switch guardDecision(true, s.bridge != nil, s.checked, now) {
 		case guardEnsure:
 			s.checked = now
-			state, sandbox, b := s, s.sandbox, s.bridge
-			ops = append(ops, func() { d.setGuard(state, d.ensureEgressGuard(sandbox, b)) })
+			state, gateway, sandbox, b := s, gw, s.sandbox, s.bridge
+
+			var door *bool // what the units of this pass want; nil when none does
+			if w != nil {
+				wants := w.door
+				door = &wants
+			}
+
+			ops = append(ops, d.guardOp(func() { state.checked = time.Time{} }, func(ctx context.Context) {
+				if d.tracked(gateway, state) {
+					d.setGuard(state, d.ensureEgressGuard(ctx, sandbox, b, door), door)
+				}
+			}))
 		case guardInstall:
 			s.checked = now
 			state, sandbox, gateway, door := s, s.sandbox, gw, s.door
-			ops = append(ops, func() {
-				if b, ok := d.installGuard(sandbox, gateway, door); ok {
-					d.setGuard(state, b)
+			ops = append(ops, d.guardOp(func() { state.checked = time.Time{} }, func(ctx context.Context) {
+				// Forgotten by releaseIfGone, queued before this: the bridge is gone, and there
+				// is nothing to install and no open host to warn of.
+				if !d.tracked(gateway, state) {
+					return
 				}
-			})
+
+				if b, ok := d.installGuard(ctx, sandbox, gateway, door, false); ok {
+					d.setGuard(state, b, nil)
+				}
+			}))
 		}
 	}
 
 	return ops
 }
 
-func (d *daemon) setGuard(s *egressGuard, b fc.Bridge) {
+// guardOp is one piece of a pass's iptables work. The pass has one deadline for all of it; a
+// piece it left no time for calls notRun, under d.mu, so that the next pass does it.
+func (d *daemon) guardOp(notRun func(), run func(context.Context)) func(context.Context) {
+	return func(ctx context.Context) {
+		if ctx.Err() != nil {
+			d.mu.Lock()
+			defer d.mu.Unlock()
+
+			notRun()
+
+			return
+		}
+
+		run(ctx)
+	}
+}
+
+func (d *daemon) tracked(gw string, s *egressGuard) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+
+	return d.guards[gw] == s
+}
+
+// setGuard records the bridge now guarded. door, when known, is what the units want of it: a new
+// bridge was guarded that way, so the tracked one must not remember the old bridge's door.
+func (d *daemon) setGuard(s *egressGuard, b fc.Bridge, door *bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if door != nil && s.bridge != nil && b != nil && s.bridge.Bridge() != b.Bridge() {
+		s.door = *door
+	}
 
 	s.bridge = b
 }
 
 // releaseIfGone forgets and releases the guard of a gateway no unit asks for any more, once no
 // interface holds it. While one does, the guard stays and goes on being checked.
-func (d *daemon) releaseIfGone(gw, sandbox string, b fc.Bridge) {
+func (d *daemon) releaseIfGone(ctx context.Context, gw, sandbox string, b fc.Bridge) {
 	g := d.guardForEgress()
 	if g != nil {
 		if _, err := g.Resolve(gw); !errors.Is(err, fc.ErrNoInterface) {
@@ -167,13 +215,13 @@ func (d *daemon) releaseIfGone(gw, sandbox string, b fc.Bridge) {
 	d.guardWarnChanged(gw, "")
 
 	if b != nil {
-		d.releaseEgressGuard(sandbox, b)
+		d.releaseEgressGuard(ctx, sandbox, b)
 	}
 }
 
 // installEgressGuard is installGuard for a bridge with a filter behind it.
-func (d *daemon) installEgressGuard(sandbox, gw string) (fc.Bridge, bool) {
-	return d.installGuard(sandbox, gw, true)
+func (d *daemon) installEgressGuard(ctx context.Context, sandbox, gw string) (fc.Bridge, bool) {
+	return d.installGuard(ctx, sandbox, gw, true, false)
 }
 
 // installGuard closes this host to the guests of the docker bridge whose gateway is gw, except
@@ -183,8 +231,8 @@ func (d *daemon) installEgressGuard(sandbox, gw string) (fc.Bridge, bool) {
 // A failure is logged as a warning and not a refusal: the sandbox is already running when the
 // daemon reconciles it, and refusing here would stop no packet. The caller that needs the
 // guard (ZopDay's agent runner) checks for the chain before it starts work.
-func (d *daemon) installGuard(sandbox, gw string, door bool) (fc.Bridge, bool) {
-	b, ok, warn := d.tryInstallEgressGuard(sandbox, gw, door)
+func (d *daemon) installGuard(ctx context.Context, sandbox, gw string, door, fresh bool) (fc.Bridge, bool) {
+	b, ok, warn := d.tryInstallEgressGuard(ctx, sandbox, gw, door, fresh)
 	if warn != "" {
 		// A guard that cannot be installed is retried every egressGuardCheckEvery, and a failure
 		// that never goes away would otherwise log the same line twice a minute for as long as the
@@ -225,7 +273,7 @@ func (d *daemon) guardWarnChanged(gw, msg string) bool {
 
 // tryInstallEgressGuard is installEgressGuard's body: it returns the warning to log instead of
 // logging it.
-func (d *daemon) tryInstallEgressGuard(sandbox, gw string, door bool) (fc.Bridge, bool, string) {
+func (d *daemon) tryInstallEgressGuard(ctx context.Context, sandbox, gw string, door, fresh bool) (fc.Bridge, bool, string) {
 	// A loopback gateway is no bridge: a filter bound there (a test's) has no guests to close the
 	// host to, and guarding lo would cut the host off from itself.
 	if a, err := netip.ParseAddr(gw); err == nil && a.IsLoopback() {
@@ -248,13 +296,13 @@ func (d *daemon) tryInstallEgressGuard(sandbox, gw string, door bool) (fc.Bridge
 		return nil, false, fmt.Sprintf("egress guard: %v; the host is open to this sandbox's guests", err)
 	}
 
-	b.NoDoor = !door
+	b.NoDoor, b.Fresh = !door, fresh
 	iface := b.Iface
 
-	ctx, cancel := context.WithTimeout(context.Background(), egressGuardTimeout)
-	defer cancel()
+	err = g.Install(ctx, b)
+	b.Fresh = false // said once: a later repair keeps a door another process adds
 
-	if err := g.Install(ctx, b); err != nil {
+	if err != nil {
 		if errors.Is(err, fc.ErrNoFirewall) {
 			return nil, false, fmt.Sprintf("egress guard: %v, so this host's own addresses stay reachable "+
 				"from the sandbox. Install iptables, or close INPUT from %s yourself and set "+
@@ -318,7 +366,7 @@ func guardDecision(wanted, have bool, checked, now time.Time) guardAction {
 // (br-<id>) when a network is removed and made again with the same subnet, and Ensure would
 // otherwise keep checking, and re-hooking, an interface that no longer exists. It returns the
 // bridge now guarded - b, or the new one.
-func (d *daemon) ensureEgressGuard(sandbox string, b fc.Bridge) fc.Bridge {
+func (d *daemon) ensureEgressGuard(ctx context.Context, sandbox string, b fc.Bridge, want *bool) fc.Bridge {
 	g := d.guardForEgress()
 	if g == nil {
 		return b
@@ -336,20 +384,27 @@ func (d *daemon) ensureEgressGuard(sandbox string, b fc.Bridge) fc.Bridge {
 		// bridge stays recorded and the next check tries again.
 		e, isEgress := b.(fc.EgressBridge)
 
-		nb, ok := d.installGuard(sandbox, b.Gateway(), !isEgress || !e.NoDoor)
+		// A new interface is a new network: its door is what the units want now, and a port
+		// left in the chain by the old one is not carried over.
+		door := !isEgress || !e.NoDoor
+		if want != nil {
+			door = *want
+		}
+
+		nb, ok := d.installGuard(ctx, sandbox, b.Gateway(), door, want != nil)
 		if !ok {
 			return b
 		}
 
-		d.releaseEgressGuard(sandbox, b)
+		d.releaseEgressGuard(ctx, sandbox, b)
 
 		return nb
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), egressGuardTimeout)
-	defer cancel()
-
 	repaired, err := g.Ensure(ctx, b)
+	if err == nil {
+		d.guardWarnChanged(b.Gateway(), "") // so that the same failure, back again, is logged
+	}
 
 	switch {
 	case errors.Is(err, fc.ErrIPv6On):
@@ -373,14 +428,11 @@ func (d *daemon) ensureEgressGuard(sandbox string, b fc.Bridge) fc.Bridge {
 // chain and its hooks behind, and nothing else would ever name them again. A chain is an orphan
 // when no interface on this host holds the gateway its name decodes to, so a live bridge's is
 // never touched, and so is one outside sbx's own egress block.
-func (d *daemon) sweepOrphanEgressGuards() {
+func (d *daemon) sweepOrphanEgressGuards(ctx context.Context) {
 	g := d.guardForEgress()
 	if g == nil {
 		return
 	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), egressGuardTimeout)
-	defer cancel()
 
 	removed, err := g.SweepEgress(ctx, provider.EgressBlock)
 
@@ -398,28 +450,22 @@ func (d *daemon) sweepOrphanEgressGuards() {
 
 // releaseEgressGuard removes a gone bridge's rules, so a host with no filtered or deny docker
 // sandbox carries no rule of sbx's.
-func (d *daemon) releaseEgressGuard(sandbox string, b fc.Bridge) {
+func (d *daemon) releaseEgressGuard(ctx context.Context, sandbox string, b fc.Bridge) {
 	g := d.guardForEgress()
 	if g == nil {
 		return
 	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), egressGuardTimeout)
-	defer cancel()
 
 	if err := g.Release(ctx, b); err != nil {
 		logs.Default.Warn(sandbox, "", "egress guard on %s could not be removed: %v", b.Bridge(), err)
 	}
 }
 
-// hostedRefuse is the Refuse of a filter this daemon hosts: a microVM's (bridge set) refuses its
-// own plan, a docker sandbox's refuses sbx's egress block, and both refuse private ranges and every
-// subnet this host is on unless the operator widens them (--vm-egress-allow). Any filter hosted
-// here dials as this daemon, so the sandbox's policy, written by its API caller, opens none of it.
-func hostedRefuse(bridge string, widen []netip.Prefix) func(netip.Addr) bool {
-	if bridge != "" {
-		return egress.VMRefuse(fc.Plan, widen)
-	}
-
-	return egress.VMRefuse(provider.EgressBlock, widen)
+// hostedRefuse is the Refuse of a filter this daemon hosts, a microVM's or a docker sandbox's:
+// both refuse the microVMs' plan and sbx's egress block, which no widening opens, and private
+// ranges and every subnet this host is on unless the operator widens them (--vm-egress-allow). Any
+// filter hosted here dials as this daemon, so the sandbox's policy, written by its API caller,
+// opens none of it.
+func hostedRefuse(widen []netip.Prefix) func(netip.Addr) bool {
+	return egress.VMRefuse(widen, fc.Plan, provider.EgressBlock)
 }

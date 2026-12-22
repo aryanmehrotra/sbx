@@ -16,6 +16,10 @@ import (
 // must not hang behind a host whose lock is held.
 const guardInstallTimeout = 20 * time.Second
 
+// startGuardTimeout bounds the check before a start. Shorter: a wake is waiting on it, and the
+// daemon's pass repairs what this one had no time for.
+const startGuardTimeout = 5 * time.Second
+
 // guardEgressBridge closes the host to the guests of the docker egress bridge whose gateway is gw,
 // before any container is on it. door is set for a bridge whose filter the daemon hosts, and opens
 // that one port; a bridge of deny services opens none. The daemon installs the same guard
@@ -30,9 +34,9 @@ const guardInstallTimeout = 20 * time.Second
 // firecracker path words it: refusing here would stop no packet, and the daemon retries. It is
 // not a refusal for a second reason: a non-root user of the docker group cannot write iptables,
 // and would be locked out of every filtered sandbox.
-func guardEgressBridge(gw string, door bool) {
+func guardEgressBridge(gw string, door, fresh bool) {
 	if g := hostGuard(); g != nil {
-		installEgressBridgeGuard(g, gw, door, warnStderr)
+		installEgressBridgeGuard(g, gw, door, fresh, warnStderr)
 	}
 }
 
@@ -47,7 +51,7 @@ var ensureStartGuard = ensureEgressGuardOnStart
 // before the container runs again: the daemon's repair comes after, and "sbx exec" needs no daemon
 // at all. Only for a process that can write iptables. Another one would warn at every wake, and
 // could not repair anything.
-func ensureEgressGuardOnStart(gw string, door bool) {
+func ensureEgressGuardOnStart(ctx context.Context, gw string, door bool) {
 	if !hostcap.NetAdmin() {
 		return
 	}
@@ -67,9 +71,6 @@ func ensureEgressGuardOnStart(gw string, door bool) {
 	}
 
 	b.NoDoor = !door
-
-	ctx, cancel := context.WithTimeout(context.Background(), guardInstallTimeout)
-	defer cancel()
 
 	if _, err := g.Ensure(ctx, b); err != nil {
 		warnStderr(fmt.Sprintf("egress guard on %s could not be checked or repaired: %v", b.Iface, err))
@@ -100,14 +101,14 @@ func hostGuard() *fc.Guard {
 func warnStderr(msg string) { fmt.Fprintln(os.Stderr, "  warning: "+msg) }
 
 // installEgressBridgeGuard is guardEgressBridge's body, with the guard and the warning given.
-func installEgressBridgeGuard(g *fc.Guard, gw string, door bool, warn func(string)) {
+func installEgressBridgeGuard(g *fc.Guard, gw string, door, fresh bool, warn func(string)) {
 	b, err := g.EgressBridgeFor(gw, EgressBlock)
 	if err != nil {
 		warn(fmt.Sprintf("egress guard: %v; the host is open to this sandbox's guests", err))
 		return
 	}
 
-	b.NoDoor = !door
+	b.NoDoor, b.Fresh = !door, fresh
 
 	ctx, cancel := context.WithTimeout(context.Background(), guardInstallTimeout)
 	defer cancel()

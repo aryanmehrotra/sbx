@@ -38,7 +38,7 @@ func TestStartChecksTheBridgeGuardFirst(t *testing.T) {
 
 		var got []call
 
-		ensureStartGuard = func(gw string, door bool) { got = append(got, call{gw, door, f.starts}) }
+		ensureStartGuard = func(_ context.Context, gw string, door bool) { got = append(got, call{gw, door, f.starts}) }
 
 		if err := d.Start(context.Background(), "sbx-x-db"); err != nil {
 			t.Fatal(err)
@@ -89,7 +89,7 @@ func TestInstallEgressBridgeGuardOpensNoPortForADenyBridge(t *testing.T) {
 			return "", nil
 		}}
 
-	installEgressBridgeGuard(g, "198.18.9.1", false, func(m string) { t.Error(m) })
+	installEgressBridgeGuard(g, "198.18.9.1", false, false, func(m string) { t.Error(m) })
 
 	all := strings.Join(cmds, "\n")
 	if !strings.Contains(all, "-I INPUT 1 -i br-test") || strings.Contains(all, "-A SBX-EG198-18-9-1 -p tcp") || strings.Contains(all, "-t mangle -A SBX-EG198-18-9-1 -p tcp") {
@@ -114,7 +114,11 @@ func TestCreateGuardsTheBridgeBeforeTheContainerRuns(t *testing.T) {
 
 		var doors []bool
 
-		createGuard = func(gw string, door bool) {
+		createGuard = func(gw string, door, fresh bool) {
+			if !fresh {
+				t.Errorf("%s: this create made the network, so its bridge is fresh", name)
+			}
+
 			if _, err := os.Stat(record); err == nil {
 				t.Errorf("%s: guarded after the container ran", name)
 			}
@@ -170,7 +174,7 @@ func TestResumeChecksTheBridgeGuardFirst(t *testing.T) {
 	}
 
 	calls := 0
-	ensureStartGuard = func(string, bool) {
+	ensureStartGuard = func(context.Context, string, bool) {
 		if _, err := os.Stat(filepath.Join(dir, "started")); err == nil {
 			t.Error("guarded after the start")
 		}

@@ -179,6 +179,10 @@ type EgressBridge struct {
 	// keeps it (install), because a deny service and a filtered one of the same sandbox share
 	// the bridge, and whichever was made second must not close the other's door.
 	NoDoor bool
+
+	// Fresh is a bridge that was just made: whatever a chain of this name holds was left by an
+	// older bridge on the same /24, so NoDoor is taken as said and that chain's port is not kept.
+	Fresh bool
 }
 
 func (b EgressBridge) Bridge() string  { return b.Iface }
@@ -434,11 +438,7 @@ func (g *Guard) install(ctx context.Context, a Bridge) error {
 		return fmt.Errorf("no chain name for gateway %q: only an IPv4 gateway can be guarded", a.Gateway())
 	}
 
-	if e, ok := a.(EgressBridge); ok && e.NoDoor && g.hasDoor(ctx, e) {
-		e.NoDoor = false // another service's filter: see EgressBridge.NoDoor
-		a = e
-	}
-
+	a = g.keepDoor(ctx, a)
 	shares := g.shares(a)
 
 	// A chain of this name that is not whole and names another gateway is somebody else's (or a
@@ -549,6 +549,17 @@ func (g *Guard) replace(ctx context.Context, s share, chain string) error {
 	}
 
 	return nil
+}
+
+// keepDoor is a with the door kept that its chains already have: another service's filter, see
+// EgressBridge.NoDoor. A bridge that was just made (Fresh) inherits none.
+func (g *Guard) keepDoor(ctx context.Context, a Bridge) Bridge {
+	if e, ok := a.(EgressBridge); ok && e.NoDoor && !e.Fresh && g.hasDoor(ctx, e) {
+		e.NoDoor = false
+		return e
+	}
+
+	return a
 }
 
 // hasDoor reports whether a's chains already let the guests reach the filter's port.
@@ -693,15 +704,97 @@ func (g *Guard) foreignGateway(ctx context.Context, s share, chain, gw string) s
 	return ""
 }
 
-// holds reports whether chain in s's table has every rule s gives it.
+// holds reports whether chain in s's table is exactly what s gives it.
 func (g *Guard) holds(ctx context.Context, s share, chain string) bool {
+	ok, err := g.chainWhole(ctx, s, chain)
+
+	return ok && err == nil
+}
+
+// chainWhole reports whether chain has s's rules, those only, and in s's order: an interrupted
+// replace leaves every rule present with a DROP above the ones that let traffic by, or old rules
+// below the new. The only error is ErrNoFirewall; anything else that cannot be read is not whole.
+func (g *Guard) chainWhole(ctx context.Context, s share, chain string) (bool, error) {
 	for _, r := range s.rules {
-		if g.ipt(ctx, s.table, append([]string{"-C", chain}, r...)...) != nil {
-			return false
+		if err := g.ipt(ctx, s.table, append([]string{"-C", chain}, r...)...); err != nil {
+			if errors.Is(err, ErrNoFirewall) {
+				return false, err
+			}
+
+			return false, nil
 		}
 	}
 
-	return true
+	args := []string{"-S", chain}
+	if s.table != "" {
+		args = append([]string{"-t", s.table}, args...)
+	}
+
+	out, err := g.Run(ctx, args...)
+	if err != nil {
+		if errors.Is(err, ErrNoFirewall) {
+			return false, err
+		}
+
+		return false, nil
+	}
+
+	n := 0
+
+	for _, line := range strings.Split(out, "\n") {
+		f := strings.Fields(line)
+		if len(f) < 2 || f[0] != "-A" || f[1] != chain {
+			continue
+		}
+
+		if n >= len(s.rules) || ruleKey(f[2:]) != ruleKey(s.rules[n]) {
+			return false, nil
+		}
+
+		n++
+	}
+
+	return n == len(s.rules), nil
+}
+
+// ruleKey is a rule in a form that is the same as written and as "iptables -S" prints it back:
+// -S reorders options, adds "-m tcp" and "/32", and sorts the conntrack states its own way.
+func ruleKey(rule []string) string {
+	var opts []string
+
+	not := ""
+
+	for i := 0; i < len(rule); i++ {
+		if rule[i] == "!" {
+			not = "!"
+			continue
+		}
+
+		flag, v := rule[i], ""
+		if i+1 < len(rule) {
+			v = rule[i+1]
+			i++
+		}
+
+		switch flag {
+		case "-m":
+			not = ""
+			continue
+		case "-s", "-d":
+			v = strings.TrimSuffix(v, "/32")
+		case "--ctstate":
+			states := strings.Split(v, ",")
+			slices.Sort(states)
+			v = strings.Join(states, ",")
+		}
+
+		opts = append(opts, not+flag+" "+v)
+		not = ""
+	}
+
+	slices.Sort(opts)
+
+	return strings.Join(opts, "|")
 }
 
 // Ensure puts back a guard something removed while its bridge stood - a `iptables -F`, a
@@ -709,8 +802,9 @@ func (g *Guard) holds(ctx context.Context, s share, chain string) bool {
 // checks and no write. Called on every wake and every daemon reconcile, so a rule flushed by hand
 // is gone for one refresh interval at most, not until the sandbox is recreated.
 //
-// It checks each hook and every rule of each chain (not their order), so a rule missing from a
-// chain made by an older sbx is put back too. And the IPv6 half: the bridge's disable_ipv6, which
+// It checks each hook, and that each chain holds its rules and no others, in order: a rule missing
+// from a chain made by an older sbx is put back, and a chain an interrupted rewrite left in the
+// wrong order is rewritten. And the IPv6 half: the bridge's disable_ipv6, which
 // a sysctl reload or a network manager can set back to 0, is read and - if it is not 1 - written
 // and read back. Either half that cannot be put back is an error; a microVM's caller refuses the
 // VM on it.
@@ -775,20 +869,16 @@ func (g *Guard) whole(ctx context.Context, a Bridge) (bool, error) {
 
 // tablesWhole is the iptables half of whole.
 func (g *Guard) tablesWhole(ctx context.Context, a Bridge) (bool, error) {
+	a = g.keepDoor(ctx, a)
 	chain := a.Chain()
 
 	for _, s := range g.shares(a) {
-		var checks [][]string
-		for _, r := range s.rules {
-			checks = append(checks, append([]string{"-C", chain}, r...))
+		if ok, err := g.chainWhole(ctx, s, chain); !ok || err != nil {
+			return false, err
 		}
 
 		for _, h := range s.hooks {
-			checks = append(checks, append([]string{"-C"}, h...))
-		}
-
-		for _, c := range checks {
-			if err := g.ipt(ctx, s.table, c...); err != nil {
+			if err := g.ipt(ctx, s.table, append([]string{"-C"}, h...)...); err != nil {
 				if errors.Is(err, ErrNoFirewall) {
 					return false, err
 				}

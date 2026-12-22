@@ -196,7 +196,7 @@ func (f *Filter) Permits(host string) bool {
 	c := f.pol.Load()
 
 	if a, err := netip.ParseAddr(host); err == nil {
-		return c.allowsAddr(a) && !f.refused(a)
+		return c.allowsAddr(a) && !c.deniesEmbedded(a) && !f.refused(a)
 	}
 
 	return c.allowsName(host)
@@ -246,6 +246,15 @@ func embeddedV4(a netip.Addr) (netip.Addr, bool) {
 	}
 
 	return netip.Addr{}, false
+}
+
+// deniesEmbedded reports whether a deny CIDR covers the IPv4 address a stands for (embeddedV4): the
+// gateway dials that address, whatever the form it was named in. Deny only: an IPv4 allow rule
+// does not open the IPv6 form, and a default of deny does not shut an IPv6 one that is allowed.
+func (c *compiled) deniesEmbedded(a netip.Addr) bool {
+	v4, ok := embeddedV4(a.Unmap())
+
+	return ok && contains(c.deny, v4)
 }
 
 // errDenied is a destination the policy refuses, as opposed to one that could not be reached.
@@ -303,7 +312,7 @@ func (f *Filter) admit(ctx context.Context, host string) ([]netip.Addr, error) {
 			return nil, &errDenied{why: host + closedOff, door: true}
 		}
 
-		if !c.allowsAddr(a) {
+		if !c.allowsAddr(a) || c.deniesEmbedded(a) {
 			return nil, &errDenied{why: host}
 		}
 
@@ -326,7 +335,7 @@ func (f *Filter) admit(ctx context.Context, host string) ([]netip.Addr, error) {
 			return nil, &errDenied{why: fmt.Sprintf("%s resolves to %s%s", host, a, closedOff), door: true}
 		}
 
-		if c.deniesResolved(a) {
+		if c.deniesResolved(a) || c.deniesEmbedded(a) {
 			return nil, &errDenied{why: fmt.Sprintf("%s resolves to %s, which the policy denies", host, a)}
 		}
 	}

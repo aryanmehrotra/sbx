@@ -21,7 +21,7 @@ func TestAZonedAddressLiteralIsRefusedOnEveryMethod(t *testing.T) {
 	}
 
 	private := NewPolicy(Policy{DefaultAction: ActionAllow})
-	private.Refuse = vmRefuse(fakeAddrs(), vmPlan, nil)
+	private.Refuse = vmRefuse(fakeAddrs(), nil, vmPlan)
 
 	for name, f := range map[string]*Filter{"no refuse func": open, "deny CIDR": denying, "private": private} {
 		if f.Permits("[" + zoned + "]:80") {
@@ -59,7 +59,7 @@ func TestAZonedAddressLiteralIsRefusedOnEveryMethod(t *testing.T) {
 func TestPrivateCoversTheCloudPlatformAddressesAndEmbeddedIPv4(t *testing.T) {
 	filter := func(widen ...netip.Prefix) *Filter {
 		f := NewPolicy(Policy{DefaultAction: ActionAllow})
-		f.Refuse = vmRefuse(fakeAddrs("203.0.113.9"), vmPlan, widen)
+		f.Refuse = vmRefuse(fakeAddrs("203.0.113.9"), widen, vmPlan)
 
 		return f
 	}

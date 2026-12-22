@@ -1,0 +1,149 @@
+package daemon
+
+import (
+	"context"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/aryanmehrotra/sbx/internal/fc"
+	"github.com/aryanmehrotra/sbx/internal/logs"
+	"github.com/aryanmehrotra/sbx/internal/provider"
+)
+
+const passGW = "198.18.9.1"
+
+var (
+	filtered = []provider.Unit{{Sandbox: "sb", EgressGateway: passGW}}
+	denied   = []provider.Unit{{Sandbox: "sb", EgressDenyGateway: passGW}}
+)
+
+func runPass(d *daemon, ctx context.Context, units []provider.Unit, now time.Time) {
+	d.mu.Lock()
+	ops := d.planEgressGuards(units, now)
+	d.mu.Unlock()
+
+	for _, op := range ops {
+		op(ctx)
+	}
+}
+
+func rulesMade(cmds []string) []string {
+	return slices.DeleteFunc(slices.Clone(cmds), func(c string) bool {
+		f := strings.Fields(c)
+		return !slices.Contains(f, "-N") && !slices.Contains(f, "-I") && !slices.Contains(f, "-A")
+	})
+}
+
+// A bridge that went before it was ever guarded is forgotten without an install and without the
+// warning that the host is open. One that is only missing from a pass is still retried.
+func TestAGoneNeverGuardedBridgeIsNotInstalled(t *testing.T) {
+	for name, gone := range map[string]bool{"gone": true, "missing from a pass": false} {
+		var buf strings.Builder
+
+		prev := logs.Default.SetOutput(&buf)
+
+		ifaces := map[string]string{passGW: "br-a"}
+		i := &ipt{fail: "-I INPUT"}
+		d := &daemon{egressGuard: testGuard(i, ifaces)}
+		now := time.Now()
+
+		runPass(d, context.Background(), filtered, now) // fails: never guarded
+
+		if gone {
+			delete(ifaces, passGW)
+		}
+
+		i.cmds, i.fail = nil, ""
+		buf.Reset()
+
+		runPass(d, context.Background(), nil, now.Add(time.Minute))
+
+		logs.Default.SetOutput(prev)
+
+		if made := rulesMade(i.cmds); gone == (len(made) > 0) {
+			t.Errorf("%s: rules made %q", name, made)
+		}
+
+		if gone && strings.Contains(buf.String(), "open") {
+			t.Errorf("%s: logged %q", name, buf.String())
+		}
+	}
+}
+
+func TestASuccessfulEnsureForgetsTheLastWarning(t *testing.T) {
+	d := &daemon{egressGuard: testGuard(&ipt{}, map[string]string{passGW: "br-a"})}
+	d.guardWarnChanged(passGW, "could not be checked")
+
+	d.ensureEgressGuard(context.Background(), "sb", fc.EgressBridge{Iface: "br-a", GW: passGW}, nil)
+
+	if !d.guardWarnChanged(passGW, "could not be checked") {
+		t.Error("the same failure after a success would not be logged")
+	}
+}
+
+// One deadline covers the pass, and what it left no time for is done by the next one.
+func TestAPassOutOfTimeRunsNothingAndRetries(t *testing.T) {
+	i := &ipt{}
+	d := &daemon{egressGuard: testGuard(i, map[string]string{passGW: "br-a"})}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	now := time.Now()
+	runPass(d, ctx, filtered, now)
+
+	if len(i.cmds) != 0 {
+		t.Fatalf("ran with no time left: %q", i.cmds)
+	}
+
+	runPass(d, context.Background(), filtered, now.Add(time.Second))
+
+	if len(rulesMade(i.cmds)) == 0 {
+		t.Fatal("the next pass did not install the guard")
+	}
+}
+
+// A new network on a gateway the daemon still tracks takes the door its units want now, not the
+// old bridge's, even with the old chain's port still there.
+func TestANewNetworkOnATrackedGatewayGetsNoOldDoor(t *testing.T) {
+	ifaces := map[string]string{passGW: "br-old"}
+	i := &ipt{}
+	g := testGuard(i, ifaces)
+	stale := false
+	g.Run = func(ctx context.Context, args ...string) (string, error) {
+		if stale && slices.Contains(args, "-C") && slices.Contains(args, "--dport") {
+			return "", nil // the old bridge's port, still in the chain
+		}
+
+		return i.run(ctx, args...)
+	}
+
+	d := &daemon{egressGuard: g}
+	now := time.Now()
+
+	runPass(d, context.Background(), filtered, now)
+
+	ifaces[passGW], stale, i.cmds = "br-new", true, nil
+
+	runPass(d, context.Background(), denied, now.Add(time.Minute))
+
+	made := rulesMade(i.cmds)
+	if len(made) == 0 {
+		t.Fatal("the new bridge was not guarded")
+	}
+
+	for _, c := range made {
+		if strings.Contains(c, "--dport") {
+			t.Errorf("a door was opened on a bridge with no filter: %q", c)
+		}
+	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if d.guards[passGW].door {
+		t.Error("the old bridge's door is still wanted")
+	}
+}

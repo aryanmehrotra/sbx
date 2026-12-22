@@ -394,7 +394,7 @@ func (d *dockerProvider) Create(_ context.Context, sandbox string, slot, _ int, 
 
 		// Denied egress is not denied the host: the bridge's gateway is an address of it. No
 		// filter, so the guard opens no port at all.
-		createGuard(denyGW, false)
+		createGuard(denyGW, false, madeNetwork)
 	}
 
 	// The filter is ensured before asking whether the service exists, so that `sbx create` run
@@ -432,7 +432,7 @@ func (d *dockerProvider) Create(_ context.Context, sandbox string, slot, _ int, 
 		// Where it does, the host is closed to the bridge's guests now, before a container is
 		// on it (guardEgressBridge); the daemon re-checks it on every pass.
 		if hosted = bindable(gw); hosted == nil {
-			createGuard(gw, true)
+			createGuard(gw, true, madeNetwork)
 		} else {
 			fs, err := d.ensureFilterContainer(sandbox, svc.DeclaredPolicy(),
 				egress.PortGrantsFromAllowList(svc.EgressAllow))
@@ -892,7 +892,7 @@ func (d *dockerProvider) Start(ctx context.Context, ref string) error {
 		return err
 	}
 
-	guardBeforeStart(c)
+	guardBeforeStart(ctx, c)
 
 	return d.api.start(ctx, ref)
 }
@@ -1135,7 +1135,7 @@ func (d *dockerProvider) Restore(ctx context.Context, ref, name string) error {
 	if d.isPodman() {
 		// In-place restore of the container podman froze; the name is not part of podman's
 		// model, so it is accepted for API symmetry and not passed on.
-		guardBeforeStart(found)
+		guardBeforeStart(ctx, found)
 
 		_, err := d.podman("container", "restore", ref)
 
@@ -1150,7 +1150,7 @@ func (d *dockerProvider) Restore(ctx context.Context, ref, name string) error {
 		return err
 	}
 
-	guardBeforeStart(c)
+	guardBeforeStart(ctx, c)
 
 	_, err = d.docker("start", "--checkpoint", name, ref)
 
@@ -1912,12 +1912,15 @@ func denyGateway(c container, sandbox string) string {
 
 // guardBeforeStart puts the egress bridge's guard back before c runs again (ensureStartGuard). A
 // filter in a container needs none: the bridge is inside docker's VM.
-func guardBeforeStart(c container) {
+func guardBeforeStart(ctx context.Context, c container) {
+	ctx, cancel := context.WithTimeout(ctx, startGuardTimeout)
+	defer cancel()
+
 	switch {
 	case c.Labels[labelEgressGateway] != "" && c.Labels[labelEgressStat] == "":
-		ensureStartGuard(c.Labels[labelEgressGateway], true)
+		ensureStartGuard(ctx, c.Labels[labelEgressGateway], true)
 	case c.Labels[labelEgressGateway] == "" && c.Labels[labelEgressDenyGateway] != "":
-		ensureStartGuard(c.Labels[labelEgressDenyGateway], false)
+		ensureStartGuard(ctx, c.Labels[labelEgressDenyGateway], false)
 	}
 }
 

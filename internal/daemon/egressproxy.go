@@ -177,11 +177,16 @@ func (d *daemon) reconcileEgress(found []provider.Unit) {
 
 	// Guard work shells out to iptables, so it is queued here and run after the lock is released
 	// (deferred before the lock, so it runs after the unlock): the wake path takes the same lock.
-	var guardOps []func()
+	var guardOps []func(context.Context)
 
 	defer func() {
+		// One deadline for the whole pass, so a stuck xtables lock costs one wait, not one
+		// per bridge.
+		ctx, cancel := context.WithTimeout(context.Background(), egressGuardTimeout)
+		defer cancel()
+
 		for _, op := range guardOps {
-			op()
+			op(ctx)
 		}
 	}()
 
@@ -274,7 +279,7 @@ func (d *daemon) reconcileEgress(found []provider.Unit) {
 		// operator widens them. Measured 2026-12-21 (sbx v0.18.0, docker 29, Ubuntu 22.04): with
 		// only HostLocal, an allowed name that resolved to the VM's own private address
 		// (172-31-0-123.sslip.io under an allowed *.sslip.io) was dialled and answered.
-		filter.Refuse = hostedRefuse(want.bridge, d.vmWiden)
+		filter.Refuse = hostedRefuse(d.vmWiden)
 
 		// Served through the vault's interception rather than the filter directly: a CONNECT to a
 		// destination a binding covers is terminated here so the request inside it can be read and
