@@ -446,6 +446,26 @@ microVM's does, whatever the policy says
 sbx serve --vm-egress-allow 10.20.0.0/16
 ```
 
+### A filtered or deny sandbox cannot reach a service on the host
+
+**Symptom:** after an upgrade, on native docker on Linux, a connection from the sandbox to a
+database or a collector on the host (`172.17.0.1`, the bridge gateway, the host's LAN address) times
+out.
+
+**Cause:** sbx closes the host to every egress bridge
+([SECURITY.md](../SECURITY.md#containers)). `--vm-egress-allow` does not open it.
+
+**Fix:** run the service in the sandbox and reach it by its service name. Or keep the host firewall
+yours: set `SBX_FC_FIREWALL=unmanaged` for every sbx process, delete the existing chains, and write
+your own rules. For a gateway `198.18.5.1` on the bridge `br-abc`:
+
+```sh
+for t in filter mangle; do sudo iptables -t $t -S | grep SBX-EG; done
+sudo iptables -D INPUT -i br-abc -j SBX-EG198-18-5-1
+sudo iptables -t mangle -D PREROUTING -i br-abc -j SBX-EG198-18-5-1
+for t in filter mangle; do sudo iptables -t $t -F SBX-EG198-18-5-1; sudo iptables -t $t -X SBX-EG198-18-5-1; done
+```
+
 ### Under `--isolation gvisor`, `bad address 'sbx-egress:20999'`
 
 **Symptom:** every request from a filtered service fails with `bad address 'sbx-egress:20999'`.
