@@ -200,6 +200,7 @@ because its in-VM agent cannot signal end of input: copy the file in with `sbx c
 | `OPEN_SANDBOX_DOMAIN`, `OPEN_SANDBOX_API_KEY` | none | Upstream names; `sbx mcp` reads them after the `SBX_OSB_*` ones |
 | `SBX_OSB_TRACE` | unset | Any value: log the time of each create phase |
 | `SBX_EXECD_BINARY` | this binary, then a build, then the release image | Path to a Linux `sbx` to run inside sandboxes as the exec agent |
+| `SBX_EXECD_HOLD` | unset | Set by sbx inside a sandbox, not by you. `signal`: the exec agent waits for SIGUSR2 before it starts the entrypoint, while the host checks the sandbox |
 | `SBX_SOURCE_DIR` | searched upward from the working directory | sbx checkout used to cross-compile that agent (development) |
 
 ### Firecracker microVMs
