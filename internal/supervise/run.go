@@ -170,6 +170,10 @@ func (r *Runner) createRequest(ctx context.Context, spec Spec, env map[string]st
 
 func (r *Runner) supervise(ctx context.Context, spec Spec, env map[string]string, id string) (int, error) {
 	if err := r.waitRunning(ctx, id); err != nil {
+		if ctx.Err() == nil {
+			err = redact(err, env) // the status message is the runtime's words
+		}
+
 		return 0, err
 	}
 
@@ -249,6 +253,11 @@ func (r *Runner) supervise(ctx context.Context, spec Spec, env map[string]string
 		// guard, so one miss is not enough.
 		if err := r.guardOnce(runCtx, ctr, id); err != nil {
 			if unguarded++; unguarded >= 2 {
+				// Removed here and not only through the API, which may be the thing that is down.
+				if _, rmErr := r.Host.Command(context.WithoutCancel(ctx), "docker", "rm", "-f", ctr); rmErr != nil {
+					err = errors.Join(err, rmErr)
+				}
+
 				return 0, fmt.Errorf("the host is no longer guarded from this sandbox: %w", err)
 			}
 		} else {

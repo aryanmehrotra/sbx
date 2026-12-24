@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -165,10 +166,11 @@ func (f *fakeAPI) has(call string) bool {
 type fakeHost struct {
 	said bytes.Buffer
 
-	mu      sync.Mutex
-	runtime string
-	noGuard bool
-	notHeld bool
+	mu       sync.Mutex
+	runtime  string
+	noGuard  bool
+	notHeld  bool
+	imageEnv string
 	// unguarded makes the guard check fail once the program is running.
 	unguarded bool
 	exit      string
@@ -184,6 +186,8 @@ func (h *fakeHost) Command(ctx context.Context, name string, args ...string) (st
 	h.mu.Unlock()
 
 	switch {
+	case strings.HasPrefix(line, "docker image inspect") && strings.Contains(line, ".Config.Env"):
+		return h.imageEnv, nil
 	case strings.HasPrefix(line, "docker image inspect"):
 		return `["/entry"]|||["serve"]`, nil
 	case strings.HasPrefix(line, "docker ps"):
@@ -297,10 +301,11 @@ func TestProgramNeverStartsInAnUnverifiedSandbox(t *testing.T) {
 		api  *fakeAPI
 		host *fakeHost
 	}{
-		"wrong runtime": {&fakeAPI{}, &fakeHost{runtime: "runc", exit: "0"}},
-		"no host guard": {&fakeAPI{}, &fakeHost{runtime: "runsc", noGuard: true, exit: "0"}},
-		"not held":      {&fakeAPI{}, &fakeHost{runtime: "runsc", notHeld: true, exit: "0"}},
-		"vault refused": {&fakeAPI{vaultErr: "bad value tok-secret"}, &fakeHost{runtime: "runsc", exit: "0"}},
+		"wrong runtime":         {&fakeAPI{}, &fakeHost{runtime: "runc", exit: "0"}},
+		"no host guard":         {&fakeAPI{}, &fakeHost{runtime: "runsc", noGuard: true, exit: "0"}},
+		"not held":              {&fakeAPI{}, &fakeHost{runtime: "runsc", notHeld: true, exit: "0"}},
+		"image forges the hold": {&fakeAPI{}, &fakeHost{runtime: "runsc", imageEnv: `["SBX_EXECD_HOLD=signal"]`, exit: "0"}},
+		"vault refused":         {&fakeAPI{vaultErr: "bad value tok-secret"}, &fakeHost{runtime: "runsc", exit: "0"}},
 	} {
 		_, err := run(t, tc.api, tc.host, nil)
 
@@ -358,8 +363,13 @@ func TestAnEarlierRunsSandboxIsRemovedFirst(t *testing.T) {
 func TestARunThatLosesItsHostGuardEnds(t *testing.T) {
 	api := &fakeAPI{}
 
-	_, err := run(t, api, &fakeHost{runtime: "runsc", unguarded: true, hang: true}, nil)
+	host := &fakeHost{runtime: "runsc", unguarded: true, hang: true}
+	_, err := run(t, api, host, nil)
 	if err == nil || !strings.Contains(err.Error(), "no longer guarded") || api.exists {
 		t.Fatalf("err %v, exists %v", err, api.exists)
+	}
+
+	if !slices.Contains(host.ran, "docker rm -f ctr1") {
+		t.Errorf("the container was left to the API: %q", host.ran)
 	}
 }

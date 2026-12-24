@@ -106,8 +106,23 @@ func (r *Runner) verifyRuntime(ctx context.Context, ctr, tier string) error {
 }
 
 // verifyHeld refuses a container whose program is already running: a daemon too old to know
-// sbx.hold starts it at once.
+// sbx.hold starts it at once. The image must not declare the variable itself, or its own
+// environment would answer for the daemon.
 func (r *Runner) verifyHeld(ctx context.Context, ctr string) error {
+	image, err := r.Host.Command(ctx, "docker", "inspect", "-f", "{{.Image}}", ctr)
+	if err != nil {
+		return err
+	}
+
+	declared, err := r.Host.Command(ctx, "docker", "image", "inspect", "-f", "{{json .Config.Env}}", image)
+	if err != nil {
+		return err
+	}
+
+	if strings.Contains(declared, `"`+execdctl.EnvHold+"=") {
+		return fmt.Errorf("the image sets %s, which is sbx's own", execdctl.EnvHold)
+	}
+
 	out, err := r.Host.Command(ctx, "docker", "inspect", "-f", "{{json .Config.Env}}", ctr)
 	if err != nil {
 		return err

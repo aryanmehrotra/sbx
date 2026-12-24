@@ -621,14 +621,20 @@ func (d *dockerProvider) Create(_ context.Context, sandbox string, slot, _ int, 
 	// A held container runs nothing from its image until it is released, and the image's own
 	// HEALTHCHECK is the image's code.
 	if svc.Env[execdctl.EnvHold] == execdctl.HoldSignal {
-		args = append(args, "--no-healthcheck")
+		// And the image's stop signal could be the one that releases it.
+		args = append(args, "--no-healthcheck", "--stop-signal", "SIGTERM")
 	} else {
 		args = append(args, healthArgs(svc, svc.HealthStartInterval != "" && d.hasStartInterval())...)
 	}
 
-	for _, k := range SortedKeys(svc.Env) {
-		args = append(args, "-e", k+"="+svc.Env[k])
+	env, envDone, err := envArgs(svc.Env)
+	if err != nil {
+		return fmt.Errorf("service %q: %w", service, err)
 	}
+
+	defer envDone()
+
+	args = append(args, env...)
 
 	if svc.Volume != "" {
 		args = append(args, "-v", volumeName(sandbox, service)+":"+svc.Volume)
