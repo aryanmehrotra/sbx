@@ -177,6 +177,22 @@ func TestCreateIsPendingThenRunning(t *testing.T) {
 	}
 }
 
+func TestCreateCanAskNeverToBeIdled(t *testing.T) {
+	h := newHarness(t)
+
+	body := minimalCreate()
+	body["extensions"] = map[string]string{"sbx.idle": "never"}
+	id := h.create(body).ID
+
+	if svc := h.p.service(id); !svc.IdleNever() {
+		t.Fatalf("idle %q: a sandbox that asked for \"never\" would still be paused by the daemon", svc.Idle)
+	}
+
+	if svc := h.p.service(h.create(minimalCreate()).ID); svc.Idle != "" {
+		t.Fatalf("idle %q on a create that did not ask", svc.Idle)
+	}
+}
+
 // The endpoint handed out must work, so Running is decided by execd answering through it -
 // and a container whose entrypoint dies is Failed with what it printed, not a timeout later.
 func TestCreateFailsWithTheContainersOutputWhenItExits(t *testing.T) {

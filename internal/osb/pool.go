@@ -169,7 +169,7 @@ func poolKey(pl plan) string {
 	return strings.Join([]string{
 		pl.rec.Image,
 		strings.Join(pl.rec.Entrypoint, "\x00"),
-		pl.cpu, pl.memory, pl.gpus, pl.onIdle,
+		pl.cpu, pl.memory, pl.gpus, pl.onIdle + pl.idle,
 		strings.Join(ports, ","),
 		plat,
 	}, "\x01")

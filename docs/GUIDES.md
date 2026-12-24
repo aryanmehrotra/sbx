@@ -241,6 +241,10 @@ finally:
     sandbox.destroy()                                # removes the sandbox, closes the client
 ```
 
+The daemon sees only traffic through it, so it pauses a sandbox that works on its own: a poller, a
+queue worker, an agent calling out. Create such a sandbox with `extensions: {"sbx.idle": "never"}`.
+It then keeps its memory and CPU until it is deleted.
+
 Warm pools: `sbx serve --osb-pool IMAGE[=N]` keeps N sandboxes (default 8) ready, so a matching
 create returns in milliseconds ([BENCHMARKS.md](BENCHMARKS.md#sbx-by-itself)). A create hits only if image, entrypoint, `resourceLimits`, ports, platform and `sbx.idle` match.
 The pool uses the SDK defaults (entrypoint `["tail", "-f", "/dev/null"]`, `cpu: "1"`,

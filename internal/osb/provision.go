@@ -37,6 +37,8 @@ type plan struct {
 	memory string
 	gpus   string
 	onIdle string
+	// idle is the service's idle override: "never" for a sandbox the daemon must leave running.
+	idle string
 
 	// egressPolicy is the networkPolicy the sandbox starts with; nil is no filter at all.
 	egressPolicy *egress.Policy
@@ -456,9 +458,13 @@ func (s *Server) validate(req createRequest) (plan, int, string, string) {
 	case "", "freeze":
 	case "sleep":
 		pl.onIdle = ""
+	case "never":
+		// For a workload that works without any request reaching it: a poller, a queue worker,
+		// an agent. Traffic is the only activity the daemon can see, so it would pause these.
+		pl.idle, pl.onIdle = "never", ""
 	default:
-		return bad("extensions[\"sbx.idle\"] %q must be \"freeze\" (the default: memory kept) "+
-			"or \"sleep\" (stopped to 0 B; background processes do not survive)", req.Extensions["sbx.idle"])
+		return bad("extensions[\"sbx.idle\"] %q must be \"freeze\" (the default: memory kept), "+
+			"\"sleep\" (stopped to 0 B; background processes do not survive) or \"never\" (never idled)", req.Extensions["sbx.idle"])
 	}
 
 	pl.iso, err = parseIsolation(req.Extensions["sbx.isolation"])
@@ -666,6 +672,7 @@ func (s *Server) provision(ctx context.Context, pl plan) {
 		Memory:              pl.memory,
 		GPUs:                pl.gpus,
 		OnIdle:              pl.onIdle,
+		Idle:                pl.idle,
 		EgressPolicy:        pl.egressPolicy,
 		VolumeMounts:        pl.volumes,
 	}
