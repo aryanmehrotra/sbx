@@ -200,6 +200,9 @@ func (r *Runner) supervise(ctx context.Context, spec Spec, env map[string]string
 		return 0, fmt.Errorf("starting the program: %w", err)
 	}
 
+	// The service manager's caller reads this line: every check has passed and the program runs.
+	fmt.Fprintf(r.Stderr, "sbx: %s is running\n", spec.Name)
+
 	runCtx, stop := context.WithCancel(ctx)
 	defer stop()
 

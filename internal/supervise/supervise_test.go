@@ -1,6 +1,7 @@
 package supervise
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -162,6 +163,8 @@ func (f *fakeAPI) has(call string) bool {
 }
 
 type fakeHost struct {
+	said bytes.Buffer
+
 	mu      sync.Mutex
 	runtime string
 	noGuard bool
@@ -247,7 +250,7 @@ func run(t *testing.T, api *fakeAPI, host *fakeHost, edit func(*Spec)) (int, err
 		edit(&spec)
 	}
 
-	r := &Runner{Client: client, Host: host, Stdout: io.Discard, Stderr: io.Discard, Tick: 5 * time.Millisecond, GuardTries: 2,
+	r := &Runner{Client: client, Host: host, Stdout: io.Discard, Stderr: &host.said, Tick: 5 * time.Millisecond, GuardTries: 2,
 		Guarded: func(_ context.Context, b fc.EgressBridge) (bool, error) {
 			return !host.noGuard && !(host.unguarded && host.started()) && b.Iface == "br-x" && !b.NoDoor, nil
 		}}
@@ -264,6 +267,10 @@ func TestRunReturnsTheProgramsStatusAndDeletesTheSandbox(t *testing.T) {
 	status, err := run(t, api, host, nil)
 	if err != nil || status != 7 {
 		t.Fatalf("status %d, %v", status, err)
+	}
+
+	if got := host.said.String(); !strings.Contains(got, "sbx: job-1 is running\n") {
+		t.Errorf("no running line: %q", got)
 	}
 
 	if api.exists {
