@@ -280,8 +280,12 @@ The daemon sees only traffic through it, so it pauses a sandbox that works on it
 queue worker, an agent calling out. Create such a sandbox with `extensions: {"sbx.idle": "never"}`.
 It then keeps its memory and CPU until it is deleted.
 
+A sandbox's container can carry your own labels, for a log collector or a cost report to read:
+`extensions: {"sbx.labels": "com.example.service=api,env=prod"}`. At most 10, docker and podman
+only, and the `sbx`, `com.docker.`, `io.containerd.` and `org.opencontainers.` names are refused.
+
 Warm pools: `sbx serve --osb-pool IMAGE[=N]` keeps N sandboxes (default 8) ready, so a matching
-create returns in milliseconds ([BENCHMARKS.md](BENCHMARKS.md#sbx-by-itself)). A create hits only if image, entrypoint, `resourceLimits`, ports, platform and `sbx.idle` match.
+create returns in milliseconds ([BENCHMARKS.md](BENCHMARKS.md#sbx-by-itself)). A create hits only if image, entrypoint, `resourceLimits`, ports, platform, `sbx.idle` and `sbx.labels` match.
 The pool uses the SDK defaults (entrypoint `["tail", "-f", "/dev/null"]`, `cpu: "1"`,
 `memory: "2Gi"`), so a plain `create(image)` hits. Each miss is logged with the field that
 differed. The pool is refused with `--provider firecracker` on a Mac or Windows. Other flags:

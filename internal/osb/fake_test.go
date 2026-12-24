@@ -77,6 +77,9 @@ func newFakeDocker() *fakeDocker {
 
 func (f *fakeDocker) Name() string { return "fake" }
 
+// ContainerLabels: the fake stands in for docker, which labels containers.
+func (f *fakeDocker) ContainerLabels() {}
+
 func (f *fakeDocker) Create(_ context.Context, sandbox string, slot, _ int, svc string, s spec.Service,
 	eps []provider.Endpoint, _ string, iso provider.Isolation) error {
 	f.mu.Lock()

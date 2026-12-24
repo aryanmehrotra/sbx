@@ -18,11 +18,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -492,6 +494,10 @@ func (d *dockerProvider) Create(_ context.Context, sandbox string, slot, _ int, 
 		// tier existed only in the flags of the command that made the sandbox, and a service
 		// added to a gVisor sandbox quietly ran on runc.
 		"--label", labelIsolation + "=" + string(cmp.Or(iso, IsolationContainer)),
+	}
+
+	for _, k := range slices.Sorted(maps.Keys(svc.Labels)) {
+		args = append(args, "--label", k+"="+svc.Labels[k])
 	}
 
 	// A non-default runtime is how the isolation tier is actually applied. Locally this is
@@ -1955,3 +1961,6 @@ var ErrEmptyVolume = errors.New("the source volume is empty or does not exist")
 func (d *dockerProvider) Where() string { return d.endpoint.String() }
 
 var _ Locator = (*dockerProvider)(nil)
+
+// ContainerLabels marks a provider that puts a service's own labels on its container.
+func (d *dockerProvider) ContainerLabels() {}

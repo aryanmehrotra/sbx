@@ -324,6 +324,10 @@ type Service struct {
 	// or `mounts` instead; this carries no policy of its own beyond "the mount is well formed".
 	VolumeMounts []VolumeMount `json:"-"`
 
+	// Labels are the caller's own container labels, for what reads the host: a log collector, a
+	// cost report. Docker only.
+	Labels map[string]string `json:"labels,omitempty"`
+
 	// OnIdle is what going idle does: "" or "stop" stops the container (0 B, the default), and
 	// "freeze" pauses it instead - memory and running processes kept, no CPU, thawed in about
 	// 10 ms by the next connection.
@@ -417,6 +421,10 @@ func (s Service) validate(name string) error {
 				return fmt.Errorf("service %q: %w", name, err)
 			}
 		}
+	}
+
+	if err := ValidateLabels(s.Labels); err != nil {
+		return fmt.Errorf("service %q: %w", name, err)
 	}
 
 	switch s.OnIdle {

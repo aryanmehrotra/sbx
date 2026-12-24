@@ -39,6 +39,8 @@ type plan struct {
 	onIdle string
 	// idle is the service's idle override: "never" for a sandbox the daemon must leave running.
 	idle string
+	// labels are the caller's own container labels.
+	labels map[string]string
 
 	// egressPolicy is the networkPolicy the sandbox starts with; nil is no filter at all.
 	egressPolicy *egress.Policy
@@ -467,6 +469,14 @@ func (s *Server) validate(req createRequest) (plan, int, string, string) {
 			"\"sleep\" (stopped to 0 B; background processes do not survive) or \"never\" (never idled)", req.Extensions["sbx.idle"])
 	}
 
+	if pl.labels, err = parseLabels(req.Extensions["sbx.labels"]); err != nil {
+		return bad("extensions[\"sbx.labels\"]: %v", err)
+	}
+
+	if _, ok := s.p.(interface{ ContainerLabels() }); !ok && len(pl.labels) > 0 {
+		return bad("extensions[\"sbx.labels\"] is supported on docker and podman only")
+	}
+
 	pl.iso, err = parseIsolation(req.Extensions["sbx.isolation"])
 	if err != nil {
 		return bad("%v", err)
@@ -673,6 +683,7 @@ func (s *Server) provision(ctx context.Context, pl plan) {
 		GPUs:                pl.gpus,
 		OnIdle:              pl.onIdle,
 		Idle:                pl.idle,
+		Labels:              pl.labels,
 		EgressPolicy:        pl.egressPolicy,
 		VolumeMounts:        pl.volumes,
 	}
@@ -1124,4 +1135,24 @@ func (s *Server) recheckHostMounts(svc spec.Service) error {
 	}
 
 	return nil
+}
+
+// parseLabels reads "key=value,key=value".
+func parseLabels(raw string) (map[string]string, error) {
+	if raw == "" {
+		return nil, nil
+	}
+
+	out := map[string]string{}
+
+	for _, pair := range strings.Split(raw, ",") {
+		k, v, ok := strings.Cut(pair, "=")
+		if _, dup := out[k]; !ok || dup {
+			return nil, fmt.Errorf("%q is not a list of key=value with each key once", raw)
+		}
+
+		out[k] = v
+	}
+
+	return out, spec.ValidateLabels(out)
 }

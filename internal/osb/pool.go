@@ -172,6 +172,7 @@ func poolKey(pl plan) string {
 		pl.cpu, pl.memory, pl.gpus, pl.onIdle + pl.idle,
 		strings.Join(ports, ","),
 		plat,
+		fmt.Sprint(pl.labels), // fmt prints a map in key order
 	}, "\x01")
 }
 
@@ -731,7 +732,8 @@ func poolBlocker(raw []byte, req createRequest) string {
 
 // poolKeyFields names poolKey's parts, in its order, as a caller would spell them.
 var poolKeyFields = []string{"image", "entrypoint", "resourceLimits.cpu", "resourceLimits.memory",
-	"resourceLimits.gpu", `extensions["sbx.idle"]`, `extensions["sbx.ports"]`, "platform"}
+	"resourceLimits.gpu", `extensions["sbx.idle"]`, `extensions["sbx.ports"]`, "platform",
+	`extensions["sbx.labels"]`}
 
 // poolDiff says which fields of a plan's key differ from the nearest pool's: the pool with the
 // fewest differences, the same image first. A create that omits resourceLimits while the pool
