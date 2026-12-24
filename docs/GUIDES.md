@@ -124,6 +124,41 @@ filtering proxy and count as activity. Other protocols do not, so give those a l
 Tighten a running sandbox with `sbx egress agent-1 --deny '*.pastebin.com'`. Rules are in
 [SPEC.md](SPEC.md#egress-the-network-a-service-may-reach).
 
+## Supervise one program
+
+`sbx supervise` runs one program in one sandbox from start to exit. A systemd unit or a cron line
+owns it: restart, schedule and overlap stay with them.
+
+```json
+{
+  "name": "nightly-report",
+  "create": {
+    "image": {"uri": "registry.example.com/report:1.4"},
+    "resourceLimits": {"cpu": "1", "memory": "1Gi"},
+    "networkPolicy": {"defaultAction": "deny", "egress": [{"action": "allow", "target": "api.example.com"}]},
+    "credentialProxy": {"enabled": true},
+    "extensions": {"sbx.isolation": "gvisor", "sbx.idle": "never"}
+  },
+  "vault": {
+    "credentials": [{"name": "token", "fromEnv": "API_TOKEN"}],
+    "bindings": [{"name": "api", "match": {"schemes": ["https"], "hosts": ["api.example.com"]},
+                  "auth": {"type": "bearer", "credential": "token"}}]
+  },
+  "timeoutSeconds": 3600
+}
+```
+
+```sh
+sbx supervise report.json --env-file /run/report.env
+```
+
+- The spec holds no secret. The env file holds `API_TOKEN=...`, one variable per line, taken as is.
+- `secretEnv` names variables the program can read. Vault entries it never sees.
+- The program starts only after gVisor (when asked for) and the host firewall are verified.
+- The exit status is the program's; 124 is a run past `timeoutSeconds`.
+- A daemon restart loses the vault. The run then ends with an error, for the unit to start again.
+- It needs `sbx serve --osb-addr`, docker and permission to read `iptables`, and the image needs `/bin/sh`.
+
 ## AI agents
 
 A coding agent (Claude Code, Cursor, Codex) can create its own sandboxes. Paste the block below

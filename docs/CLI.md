@@ -75,6 +75,7 @@ names are the command, and its own flags stay its own.
 
 | command | purpose | flags |
 |---|---|---|
+| `sbx supervise <spec.json>` | Run one program in one sandbox from start to exit, for systemd or cron to own; exits with its status. Verifies gVisor and the host firewall before the program starts, then loads the credential vault. Needs `sbx serve --osb-addr` and docker on this machine. [Guide](GUIDES.md#supervise-one-program). | `--env-file`, `--state-file`, `--rm`, `--url`, `--key` |
 | `sbx history [sandbox]` | Commands that changed something, and every wake and sleep. Reads a file. | `--limit N` (default 50, 0 = all), `--commands`, `--events`, `--json` |
 | `sbx templates` | The built-in specs and when their images were pinned. | none |
 | `sbx validate [sandbox.json]` | Check a spec, create nothing. | `--spec`, `--template` |
