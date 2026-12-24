@@ -27,7 +27,10 @@ func ValidateLabels(labels map[string]string) error {
 		case !labelKey.MatchString(k):
 			return fmt.Errorf("label key %q: a letter, then letters, digits, '.', '_' or '-', at most 63", k)
 		case strings.HasPrefix(lower, "sbx"), strings.HasPrefix(lower, "com.docker."),
-			strings.HasPrefix(lower, "io.containerd."), strings.HasPrefix(lower, "org.opencontainers."):
+			strings.HasPrefix(lower, "io.containerd."), strings.HasPrefix(lower, "org.opencontainers."),
+			strings.HasPrefix(lower, "io.podman."), strings.HasPrefix(lower, "io.containers."),
+			strings.HasPrefix(lower, "podman_"), strings.HasPrefix(lower, "traefik."),
+			strings.HasPrefix(lower, "com.datadoghq."):
 			return fmt.Errorf("label key %q is in a reserved namespace", k)
 		case !labelValue.MatchString(v):
 			return fmt.Errorf("label %s: value may hold letters, digits and . _ : / -, at most 128", k)

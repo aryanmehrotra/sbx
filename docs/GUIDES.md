@@ -154,10 +154,14 @@ sbx supervise report.json --env-file /run/report.env
 
 - The spec holds no secret. The env file holds `API_TOKEN=...`, one variable per line, taken as is.
 - `secretEnv` names variables the program can read. Vault entries it never sees.
-- The program starts only after gVisor (when asked for) and the host firewall are verified.
+- `sbx.isolation` is required: `gvisor`, or `container` to share the host kernel on purpose.
+- The program starts only after its runtime and the host firewall are verified. Until then the
+  container runs only sbx's own `execd`, so no file in the image can start it early.
+- The firewall is checked again while it runs. A run that loses its rules ends with an error.
 - The exit status is the program's; 124 is a run past `timeoutSeconds`.
 - A daemon restart loses the vault. The run then ends with an error, for the unit to start again.
-- It needs `sbx serve --osb-addr`, docker and permission to read `iptables`, and the image needs `/bin/sh`.
+- It needs `sbx serve --osb-addr`, docker and permission to read `iptables`. With a `vault`, the
+  image also needs `/bin/sh`.
 
 ## AI agents
 
@@ -282,7 +286,12 @@ It then keeps its memory and CPU until it is deleted.
 
 A sandbox's container can carry your own labels, for a log collector or a cost report to read:
 `extensions: {"sbx.labels": "com.example.service=api,env=prod"}`. At most 10, docker and podman
-only, and the `sbx`, `com.docker.`, `io.containerd.` and `org.opencontainers.` names are refused.
+only, and the `sbx`, `com.docker.`, `io.containerd.`, `io.podman.`,
+`io.containers.`, `podman_`, `traefik.`, `com.datadoghq.` and `org.opencontainers.` names are refused.
+
+`extensions: {"sbx.hold": "signal"}` starts the container with its entrypoint held until
+`docker kill -s USR2 <container>`, for a host that checks a sandbox before anything in it runs.
+Docker and podman only, and never from the warm pool.
 
 Warm pools: `sbx serve --osb-pool IMAGE[=N]` keeps N sandboxes (default 8) ready, so a matching
 create returns in milliseconds ([BENCHMARKS.md](BENCHMARKS.md#sbx-by-itself)). A create hits only if image, entrypoint, `resourceLimits`, ports, platform, `sbx.idle` and `sbx.labels` match.

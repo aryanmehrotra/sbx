@@ -2,6 +2,7 @@ package supervise
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -11,23 +12,17 @@ import (
 	"strings"
 	"time"
 
+	"github.com/aryanmehrotra/sbx/internal/execdctl"
+	"github.com/aryanmehrotra/sbx/internal/fc"
 	"github.com/aryanmehrotra/sbx/internal/osbclient"
 )
 
 const (
 	metadataKey = "supervise-name"
-	gateFile    = "/tmp/.sbx-go"
 
 	// TimedOut is the status of a run ended by its own time limit, as `timeout` reports it.
 	TimedOut = 124
 )
-
-const openGate = "touch " + gateFile + " && sleep 2 && rm -f " + gateFile
-
-// gate holds the program until the sandbox has been verified and its vault loaded. The gate
-// file is removed again, so a container started a second time waits instead of running.
-const gate = `while [ ! -e ` + gateFile + ` ]; do sleep 0.2; done
-`
 
 // trustVault makes the vault's CA trusted by the tools that read a bundle from the environment.
 // The image's own roots are kept, so hosts with no credential still verify.
@@ -56,6 +51,9 @@ type Runner struct {
 	Tick time.Duration
 	// GuardTries bounds the wait for the host guard; zero is 30.
 	GuardTries int
+	// Guarded reports whether the host's firewall rules for a bridge are all in place; nil is
+	// sbx's own check, on this machine's iptables.
+	Guarded func(context.Context, fc.EgressBridge) (bool, error)
 }
 
 func (r *Runner) tick() time.Duration {
@@ -135,12 +133,15 @@ func (r *Runner) createRequest(ctx context.Context, spec Spec, env map[string]st
 		}
 	}
 
-	script := gate
+	req.Entrypoint = argv
 	if spec.Vault != nil {
-		script += trustVault
+		req.Entrypoint = append([]string{"/bin/sh", "-c", trustVault + `exec "$@"`, "sh"}, argv...)
 	}
 
-	req.Entrypoint = append([]string{"/bin/sh", "-c", script + `exec "$@"`, "sh"}, argv...)
+	// The program is started by release, after the sandbox has been checked. sbx's own PID 1
+	// holds it, so nothing from the image runs before then.
+	req.Extensions = maps.Clone(req.Extensions)
+	req.Extensions["sbx.hold"] = execdctl.HoldSignal
 
 	req.Env = maps.Clone(req.Env)
 	if req.Env == nil {
@@ -181,7 +182,11 @@ func (r *Runner) supervise(ctx context.Context, spec Spec, env map[string]string
 		return 0, err
 	}
 
-	if err := r.verifyGuard(ctx, id); err != nil {
+	if err := r.verifyHeld(ctx, ctr); err != nil {
+		return 0, err
+	}
+
+	if err := r.verifyGuard(ctx, ctr, id); err != nil {
 		return 0, err
 	}
 
@@ -191,8 +196,8 @@ func (r *Runner) supervise(ctx context.Context, spec Spec, env map[string]string
 		}
 	}
 
-	if _, err := r.Host.Command(ctx, "docker", "exec", "-d", "-u", "0", ctr, "/bin/sh", "-c", openGate); err != nil {
-		return 0, fmt.Errorf("starting the program (the image needs /bin/sh): %w", err)
+	if _, err := r.Host.Command(ctx, "docker", "kill", "-s", "USR2", ctr); err != nil {
+		return 0, fmt.Errorf("starting the program: %w", err)
 	}
 
 	runCtx, stop := context.WithCancel(ctx)
@@ -221,7 +226,7 @@ func (r *Runner) supervise(ctx context.Context, spec Spec, env map[string]string
 
 	// The vault lives in the daemon's memory. After a daemon restart the program's requests
 	// leave without credentials and nothing else says so, so the run is ended and begun again.
-	misses := 0
+	misses, unguarded := 0, 0
 
 	for {
 		select {
@@ -235,6 +240,16 @@ func (r *Runner) supervise(ctx context.Context, spec Spec, env map[string]string
 		case <-ctx.Done():
 			return 0, ctx.Err()
 		case <-time.After(r.tick()):
+		}
+
+		// A firewall reload takes the rules with it. A container that has ended has no bridge to
+		// guard, so one miss is not enough.
+		if err := r.guardOnce(runCtx, ctr, id); err != nil {
+			if unguarded++; unguarded >= 2 {
+				return 0, fmt.Errorf("the host is no longer guarded from this sandbox: %w", err)
+			}
+		} else {
+			unguarded = 0
 		}
 
 		if spec.Vault == nil {
@@ -340,8 +355,15 @@ func redact(err error, secrets map[string]string) error {
 	msg := err.Error()
 
 	for _, v := range secrets {
-		if v != "" {
-			msg = strings.ReplaceAll(msg, v, "[secret]")
+		if v == "" {
+			continue
+		}
+
+		msg = strings.ReplaceAll(msg, v, "[secret]")
+
+		// As a server that echoes its input in JSON would write it.
+		if b, err := json.Marshal(v); err == nil {
+			msg = strings.ReplaceAll(msg, strings.Trim(string(b), `"`), "[secret]")
 		}
 	}
 

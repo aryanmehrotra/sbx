@@ -152,7 +152,7 @@ func (p *pool) take() (poolMember, bool) {
 // key get containers no caller could tell apart, so a member made for one can serve the other.
 // Empty means the plan cannot be served from any pool.
 func poolKey(pl plan) string {
-	if pl.egressPolicy != nil {
+	if pl.egressPolicy != nil || pl.hold {
 		return ""
 	}
 

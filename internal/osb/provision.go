@@ -39,6 +39,8 @@ type plan struct {
 	onIdle string
 	// idle is the service's idle override: "never" for a sandbox the daemon must leave running.
 	idle string
+	// hold keeps execd from starting the entrypoint until the host releases it.
+	hold bool
 	// labels are the caller's own container labels.
 	labels map[string]string
 
@@ -469,6 +471,18 @@ func (s *Server) validate(req createRequest) (plan, int, string, string) {
 			"\"sleep\" (stopped to 0 B; background processes do not survive) or \"never\" (never idled)", req.Extensions["sbx.idle"])
 	}
 
+	switch req.Extensions["sbx.hold"] {
+	case "":
+	case execdctl.HoldSignal:
+		if s.runsAgent() {
+			return bad("extensions[\"sbx.hold\"] is supported on docker and podman only")
+		}
+
+		pl.hold = true
+	default:
+		return bad("extensions[\"sbx.hold\"] %q must be %q or absent", req.Extensions["sbx.hold"], execdctl.HoldSignal)
+	}
+
 	if pl.labels, err = parseLabels(req.Extensions["sbx.labels"]); err != nil {
 		return bad("extensions[\"sbx.labels\"]: %v", err)
 	}
@@ -657,6 +671,12 @@ func (s *Server) provision(ctx context.Context, pl plan) {
 				env[k] = v
 			}
 		}
+	}
+
+	delete(env, execdctl.EnvHold)
+
+	if pl.hold {
+		env[execdctl.EnvHold] = execdctl.HoldSignal
 	}
 
 	svc := spec.Service{

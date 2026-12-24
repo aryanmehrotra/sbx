@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aryanmehrotra/sbx/internal/fc"
 	"github.com/aryanmehrotra/sbx/internal/osbclient"
 )
 
@@ -40,6 +41,7 @@ func TestSpecRefusesWhatItDoesNotUnderstand(t *testing.T) {
 		"not a variable name":  {`["SIGNING_KEY"]`, `["A B"]`},
 		"name with a slash":    {`"job-1"`, `"../job"`},
 		"image with no uri":    {`{"uri": "img:1"}`, `{}`},
+		"no isolation tier":    {`"sbx.isolation": "gvisor"`, ``},
 	} {
 		if _, err := LoadSpec(strings.NewReader(strings.Replace(specJSON, edit[0], edit[1], 1))); err == nil {
 			t.Errorf("%s: accepted", name)
@@ -163,9 +165,12 @@ type fakeHost struct {
 	mu      sync.Mutex
 	runtime string
 	noGuard bool
-	exit    string
-	hang    bool
-	ran     []string
+	notHeld bool
+	// unguarded makes the guard check fail once the program is running.
+	unguarded bool
+	exit      string
+	hang      bool
+	ran       []string
 }
 
 func (h *fakeHost) Command(ctx context.Context, name string, args ...string) (string, error) {
@@ -180,20 +185,18 @@ func (h *fakeHost) Command(ctx context.Context, name string, args ...string) (st
 		return `["/entry"]|||["serve"]`, nil
 	case strings.HasPrefix(line, "docker ps"):
 		return "ctr1", nil
+	case strings.HasPrefix(line, "docker inspect") && strings.Contains(line, ".Config.Env"):
+		if h.notHeld {
+			return `["PATH=/bin"]`, nil
+		}
+
+		return `["SBX_EXECD_HOLD=signal"]`, nil
+	case strings.HasPrefix(line, "docker inspect") && strings.Contains(line, ".Config.Labels"):
+		return `{"sbx.egress.gateway":"172.30.0.1","sbx.egress.stat":""}`, nil
 	case strings.HasPrefix(line, "docker inspect"):
 		return h.runtime, nil
 	case strings.HasPrefix(line, "docker network inspect"):
 		return "172.30.0.1|false|br-x|0123456789abcdef", nil
-	case strings.HasPrefix(line, "iptables") && strings.HasSuffix(line, "-S INPUT"):
-		if h.noGuard {
-			return "-P INPUT ACCEPT", nil
-		}
-
-		return "-A INPUT -i br-x -j SBX-EG172-30-0-1", nil
-	case strings.HasPrefix(line, "iptables") && strings.HasSuffix(line, "-S PREROUTING"):
-		return "-A PREROUTING -i br-x -j SBX-EG172-30-0-1", nil
-	case strings.HasPrefix(line, "iptables"):
-		return "-N SBX-EG172-30-0-1\n-A SBX-EG172-30-0-1 -j DROP", nil
 	case strings.HasPrefix(line, "docker wait"):
 		if h.hang {
 			<-ctx.Done()
@@ -216,7 +219,7 @@ func (h *fakeHost) started() bool {
 	defer h.mu.Unlock()
 
 	for _, l := range h.ran {
-		if strings.HasPrefix(l, "docker exec") {
+		if strings.HasPrefix(l, "docker kill -s USR2") {
 			return true
 		}
 	}
@@ -244,7 +247,10 @@ func run(t *testing.T, api *fakeAPI, host *fakeHost, edit func(*Spec)) (int, err
 		edit(&spec)
 	}
 
-	r := &Runner{Client: client, Host: host, Stdout: io.Discard, Stderr: io.Discard, Tick: 5 * time.Millisecond, GuardTries: 2}
+	r := &Runner{Client: client, Host: host, Stdout: io.Discard, Stderr: io.Discard, Tick: 5 * time.Millisecond, GuardTries: 2,
+		Guarded: func(_ context.Context, b fc.EgressBridge) (bool, error) {
+			return !host.noGuard && !(host.unguarded && host.started()) && b.Iface == "br-x" && !b.NoDoor, nil
+		}}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -269,7 +275,8 @@ func TestRunReturnsTheProgramsStatusAndDeletesTheSandbox(t *testing.T) {
 		t.Errorf("env = %v", req.Env)
 	}
 
-	if n := len(req.Entrypoint); n != 6 || req.Entrypoint[4] != "/entry" || req.Entrypoint[5] != "serve" {
+	if n := len(req.Entrypoint); n != 6 || req.Entrypoint[4] != "/entry" || req.Entrypoint[5] != "serve" ||
+		req.Extensions["sbx.hold"] != "signal" {
 		t.Errorf("entrypoint = %q", req.Entrypoint)
 	}
 
@@ -285,6 +292,7 @@ func TestProgramNeverStartsInAnUnverifiedSandbox(t *testing.T) {
 	}{
 		"wrong runtime": {&fakeAPI{}, &fakeHost{runtime: "runc", exit: "0"}},
 		"no host guard": {&fakeAPI{}, &fakeHost{runtime: "runsc", noGuard: true, exit: "0"}},
+		"not held":      {&fakeAPI{}, &fakeHost{runtime: "runsc", notHeld: true, exit: "0"}},
 		"vault refused": {&fakeAPI{vaultErr: "bad value tok-secret"}, &fakeHost{runtime: "runsc", exit: "0"}},
 	} {
 		_, err := run(t, tc.api, tc.host, nil)
@@ -337,5 +345,14 @@ func TestAnEarlierRunsSandboxIsRemovedFirst(t *testing.T) {
 
 	if !api.has("DELETE /sandboxes/sb1") || api.calls[1] != "DELETE /sandboxes/sb1" {
 		t.Errorf("calls = %v", api.calls)
+	}
+}
+
+func TestARunThatLosesItsHostGuardEnds(t *testing.T) {
+	api := &fakeAPI{}
+
+	_, err := run(t, api, &fakeHost{runtime: "runsc", unguarded: true, hang: true}, nil)
+	if err == nil || !strings.Contains(err.Error(), "no longer guarded") || api.exists {
+		t.Fatalf("err %v, exists %v", err, api.exists)
 	}
 }

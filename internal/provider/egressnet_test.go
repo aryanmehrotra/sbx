@@ -7,11 +7,13 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/aryanmehrotra/sbx/internal/egress"
+	"github.com/aryanmehrotra/sbx/internal/execdctl"
 	"github.com/aryanmehrotra/sbx/internal/spec"
 )
 
@@ -878,5 +880,49 @@ default            192.168.1.1        UGScg                 en0
 	if len(got) != 1 || got[0].String() != "198.18.0.0/16 on utun4" {
 		t.Fatalf("read %v from /proc/net/route, want 198.18.0.0/16 on utun4 alone: the default "+
 			"route is outside the block and br-9f is docker's own", got)
+	}
+}
+
+// An image's LABEL lands on its containers, so every label sbx sets only sometimes is written
+// on each create: otherwise an image could set sbx.egress.stat and turn the host guard off.
+func TestAnImagesLabelsCannotFillTheOnesSbxReads(t *testing.T) {
+	_, record := fakeDocker(t, "127.0.0.1")
+
+	d := newDocker(dockerEndpoint{Network: "unix", Address: "/var/run/docker.sock"})
+	svc := spec.Service{Image: "python:3.12", Ports: []int{8000}}
+
+	if err := d.Create(context.Background(), "osblab", 3, 0, "sandbox", svc,
+		[]Endpoint{{Host: "127.0.0.1", Port: 20060}}, t.TempDir(), IsolationContainer); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+
+	got, _ := os.ReadFile(record)
+	args := strings.Split(strings.TrimSpace(string(got)), "\n")
+
+	for _, k := range optionalLabels {
+		if !hasPair(args, "--label", k+"=") {
+			t.Errorf("%s is left to the image:\n%s", k, strings.Join(args, " "))
+		}
+	}
+}
+
+// Docker runs an image's HEALTHCHECK inside the container from the start, held or not.
+func TestAHeldContainerRunsNoHealthcheck(t *testing.T) {
+	_, record := fakeDocker(t, "127.0.0.1")
+
+	d := newDocker(dockerEndpoint{Network: "unix", Address: "/var/run/docker.sock"})
+	svc := spec.Service{Image: "python:3.12", Ports: []int{8000}, Health: "true",
+		Env: map[string]string{execdctl.EnvHold: execdctl.HoldSignal}}
+
+	if err := d.Create(context.Background(), "osblab", 3, 0, "sandbox", svc,
+		[]Endpoint{{Host: "127.0.0.1", Port: 20060}}, t.TempDir(), IsolationContainer); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+
+	got, _ := os.ReadFile(record)
+	args := strings.Split(strings.TrimSpace(string(got)), "\n")
+
+	if !slices.Contains(args, "--no-healthcheck") || slices.Contains(args, "--health-cmd") {
+		t.Errorf("a held container would run a health command:\n%s", strings.Join(args, " "))
 	}
 }

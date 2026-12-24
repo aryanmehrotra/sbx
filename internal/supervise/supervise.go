@@ -86,6 +86,11 @@ func (s Spec) validate() error {
 		return errors.New("spec has a vault and create.credentialProxy is not set")
 	}
 
+	if s.Create.Extensions["sbx.isolation"] == "" {
+		return errors.New(`spec create.extensions["sbx.isolation"] is required: gvisor, or container to ` +
+			"share the host kernel on purpose")
+	}
+
 	for _, n := range s.envNames() {
 		if !envRe.MatchString(n) {
 			return fmt.Errorf("%q is not an environment variable name", n)

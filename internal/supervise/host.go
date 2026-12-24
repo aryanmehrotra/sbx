@@ -13,6 +13,10 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/aryanmehrotra/sbx/internal/execdctl"
+	"github.com/aryanmehrotra/sbx/internal/fc"
+	"github.com/aryanmehrotra/sbx/internal/provider"
 )
 
 // Host is the machine the sandbox runs on: docker and the firewall, which the API says nothing
@@ -80,13 +84,13 @@ func (r *Runner) container(ctx context.Context, id string) (string, error) {
 
 // verifyRuntime refuses a container on a weaker runtime than the spec asked for.
 func (r *Runner) verifyRuntime(ctx context.Context, ctr, tier string) error {
-	want := map[string]string{"gvisor": "runsc"}[tier]
-	if tier != "" && want == "" {
-		return fmt.Errorf("isolation %q cannot be verified here; only gvisor", tier)
+	if tier == "container" {
+		return nil
 	}
 
-	if tier == "" {
-		return nil
+	want := map[string]string{"gvisor": "runsc"}[tier]
+	if want == "" {
+		return fmt.Errorf("isolation %q cannot be verified here; only gvisor or container", tier)
 	}
 
 	got, err := r.Host.Command(ctx, "docker", "inspect", "-f", "{{.HostConfig.Runtime}}", ctr)
@@ -101,14 +105,34 @@ func (r *Runner) verifyRuntime(ctx context.Context, ctr, tier string) error {
 	return nil
 }
 
+// verifyHeld refuses a container whose program is already running: a daemon too old to know
+// sbx.hold starts it at once.
+func (r *Runner) verifyHeld(ctx context.Context, ctr string) error {
+	out, err := r.Host.Command(ctx, "docker", "inspect", "-f", "{{json .Config.Env}}", ctr)
+	if err != nil {
+		return err
+	}
+
+	var env []string
+	if err := json.Unmarshal([]byte(out), &env); err != nil {
+		return fmt.Errorf("docker did not describe the sandbox: %w", err)
+	}
+
+	if !slices.Contains(env, execdctl.EnvHold+"="+execdctl.HoldSignal) {
+		return errors.New("the sandbox is not held: the sbx daemon is older than this command")
+	}
+
+	return nil
+}
+
 // verifyGuard checks that the host's own addresses are closed to the sandbox. sbx installs that
 // guard and only warns when it cannot, so a caller running untrusted code has to look. It is
 // installed on the daemon's next discovery pass, hence the retries.
-func (r *Runner) verifyGuard(ctx context.Context, id string) error {
+func (r *Runner) verifyGuard(ctx context.Context, ctr, id string) error {
 	var why error
 
 	for i := 0; ; i++ {
-		if why = r.guardOnce(ctx, id); why == nil {
+		if why = r.guardOnce(ctx, ctr, id); why == nil {
 			return nil
 		}
 
@@ -122,7 +146,7 @@ func (r *Runner) verifyGuard(ctx context.Context, id string) error {
 	}
 }
 
-func (r *Runner) guardOnce(ctx context.Context, id string) error {
+func (r *Runner) guardOnce(ctx context.Context, ctr, id string) error {
 	network := "sbx-noegress-" + id
 
 	out, err := r.Host.Command(ctx, "docker", "network", "inspect", network, "-f",
@@ -149,36 +173,33 @@ func (r *Runner) guardOnce(ctx context.Context, id string) error {
 		bridge = "br-" + f[3][:12]
 	}
 
-	chain := "SBX-EG" + strings.ReplaceAll(gw, ".", "-")
+	out, err = r.Host.Command(ctx, "docker", "inspect", "-f", `{{json .Config.Labels}}`, ctr)
+	if err != nil {
+		return err
+	}
 
-	for _, table := range []struct{ name, hook string }{{"filter", "INPUT"}, {"mangle", "PREROUTING"}} {
-		hooks, err := r.Host.Command(ctx, "iptables", "-w", "5", "-t", table.name, "-S", table.hook)
-		if err != nil {
-			return err
-		}
+	var labels map[string]string
+	if err := json.Unmarshal([]byte(out), &labels); err != nil {
+		return fmt.Errorf("docker did not describe the sandbox: %w", err)
+	}
 
-		jump := "-A " + table.hook + " -i " + bridge + " -j " + chain
-		if !slices.Contains(strings.Split(hooks, "\n"), jump) {
-			return fmt.Errorf("%s %s does not send %s to %s", table.name, table.hook, bridge, chain)
-		}
+	// A filter this host's daemon runs has one port open on the gateway; anything else, none.
+	door := labels["sbx.egress.gateway"] != "" && labels["sbx.egress.stat"] == ""
 
-		rules, err := r.Host.Command(ctx, "iptables", "-w", "5", "-t", table.name, "-S", chain)
-		if err != nil {
-			return err
-		}
-
-		lines := strings.Split(rules, "\n")
-		if lines[len(lines)-1] != "-A "+chain+" -j DROP" {
-			return fmt.Errorf("%s %s does not end in DROP", table.name, chain)
+	guarded := r.Guarded
+	if guarded == nil {
+		guarded = func(ctx context.Context, b fc.EgressBridge) (bool, error) {
+			return fc.NewGuard(provider.EgressProxyPort).Whole(ctx, b)
 		}
 	}
 
-	// A kernel without IPv6 has no directory at all; one that has it must say "off".
-	if _, err := r.Host.ReadFile("/proc/sys/net/ipv6/conf/all/disable_ipv6"); err == nil {
-		off, err := r.Host.ReadFile("/proc/sys/net/ipv6/conf/" + bridge + "/disable_ipv6")
-		if err != nil || off != "1" {
-			return fmt.Errorf("IPv6 is not disabled on %s", bridge)
-		}
+	whole, err := guarded(ctx, fc.EgressBridge{Iface: bridge, GW: gw, NoDoor: !door})
+	if err != nil {
+		return err
+	}
+
+	if !whole {
+		return fmt.Errorf("the guard rules of %s are not all in place, in order", bridge)
 	}
 
 	return nil
