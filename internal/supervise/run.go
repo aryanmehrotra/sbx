@@ -191,7 +191,7 @@ func (r *Runner) supervise(ctx context.Context, spec Spec, env map[string]string
 		}
 	}
 
-	if _, err := r.Host.Command(ctx, "docker", "exec", "-u", "0", ctr, "/bin/sh", "-c", openGate); err != nil {
+	if _, err := r.Host.Command(ctx, "docker", "exec", "-d", "-u", "0", ctr, "/bin/sh", "-c", openGate); err != nil {
 		return 0, fmt.Errorf("starting the program (the image needs /bin/sh): %w", err)
 	}
 

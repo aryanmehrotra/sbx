@@ -126,7 +126,7 @@ func (r *Runner) guardOnce(ctx context.Context, id string) error {
 	network := "sbx-noegress-" + id
 
 	out, err := r.Host.Command(ctx, "docker", "network", "inspect", network, "-f",
-		"{{(index .IPAM.Config 0).Gateway}}|{{.EnableIPv6}}|{{index .Options \"com.docker.network.bridge.name\"}}|{{.Id}}")
+		"{{(index .IPAM.Config 0).Gateway}}|{{.EnableIPv6}}|{{with index .Options \"com.docker.network.bridge.name\"}}{{.}}{{end}}|{{.Id}}")
 	if err != nil {
 		return err
 	}
