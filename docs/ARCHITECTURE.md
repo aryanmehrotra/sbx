@@ -54,7 +54,7 @@ flowchart LR
 
 ## Platform status
 
-Every provider takes the same `sandbox.json`. What has actually been run where, at v0.20.0:
+Every provider takes the same `sandbox.json`. What has actually been run where, at v0.19.0:
 
 | Provider · host | Status |
 |---|---|
