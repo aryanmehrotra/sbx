@@ -24,14 +24,6 @@ At release time, Breaking and Changed become the note's "Before you upgrade", Ad
 
 ## Added
 
-- `sbx supervise spec.json` runs one program in one sandbox, under systemd or cron, behind a verified runtime and firewall.
-- `extensions["sbx.idle"]="never"` now keeps an API sandbox running while it works with no inbound traffic.
-- `extensions["sbx.labels"]` sets your own container labels, so log collectors and cost reports can tell sandboxes apart.
-- `extensions["sbx.hold"]` holds an image's entrypoint until the host releases it, so host checks can run first.
-
 ## Changed
 
 ## Fixed
-
-- Sandbox environment values no longer appear in the docker command line, process list or error messages.
-- An image's `LABEL` or `HEALTHCHECK` can no longer change how sbx treats or checks its sandbox.
