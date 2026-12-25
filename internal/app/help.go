@@ -310,6 +310,13 @@ var help = map[string]struct{ synopsis, about, example string }{
 			"without a second sbx connect. Each is authorised by the connect token.",
 		"sbx ui --connect https://sbx.example.dev",
 	},
+	"supervise": {
+		"sbx supervise <spec.json> [--env-file FILE] [--state-file FILE] [--rm] [--url URL] [--key KEY]",
+		"Run one program in one sandbox from start to exit, for systemd or cron to own, and exit\n" +
+			"with its status. The sandbox is verified before the program starts and deleted afterwards.\n" +
+			"Needs `sbx serve --osb-addr` and docker on the same machine.",
+		"sbx supervise agent.json --env-file /run/agent.env",
+	},
 	"history": {
 		"sbx history [sandbox] [--limit N] [--commands|--events] [--json]",
 		"What happened, and who did it: commands that changed something, and every wake and\n" +

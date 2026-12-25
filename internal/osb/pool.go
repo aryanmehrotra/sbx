@@ -152,7 +152,7 @@ func (p *pool) take() (poolMember, bool) {
 // key get containers no caller could tell apart, so a member made for one can serve the other.
 // Empty means the plan cannot be served from any pool.
 func poolKey(pl plan) string {
-	if pl.egressPolicy != nil {
+	if pl.egressPolicy != nil || pl.hold {
 		return ""
 	}
 
@@ -169,9 +169,10 @@ func poolKey(pl plan) string {
 	return strings.Join([]string{
 		pl.rec.Image,
 		strings.Join(pl.rec.Entrypoint, "\x00"),
-		pl.cpu, pl.memory, pl.gpus, pl.onIdle,
+		pl.cpu, pl.memory, pl.gpus, pl.onIdle + pl.idle,
 		strings.Join(ports, ","),
 		plat,
+		fmt.Sprint(pl.labels), // fmt prints a map in key order
 	}, "\x01")
 }
 
@@ -731,7 +732,8 @@ func poolBlocker(raw []byte, req createRequest) string {
 
 // poolKeyFields names poolKey's parts, in its order, as a caller would spell them.
 var poolKeyFields = []string{"image", "entrypoint", "resourceLimits.cpu", "resourceLimits.memory",
-	"resourceLimits.gpu", `extensions["sbx.idle"]`, `extensions["sbx.ports"]`, "platform"}
+	"resourceLimits.gpu", `extensions["sbx.idle"]`, `extensions["sbx.ports"]`, "platform",
+	`extensions["sbx.labels"]`}
 
 // poolDiff says which fields of a plan's key differ from the nearest pool's: the pool with the
 // fewest differences, the same image first. A create that omits resourceLimits while the pool

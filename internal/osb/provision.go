@@ -37,6 +37,12 @@ type plan struct {
 	memory string
 	gpus   string
 	onIdle string
+	// idle is the service's idle override: "never" for a sandbox the daemon must leave running.
+	idle string
+	// hold keeps execd from starting the entrypoint until the host releases it.
+	hold bool
+	// labels are the caller's own container labels.
+	labels map[string]string
 
 	// egressPolicy is the networkPolicy the sandbox starts with; nil is no filter at all.
 	egressPolicy *egress.Policy
@@ -456,9 +462,33 @@ func (s *Server) validate(req createRequest) (plan, int, string, string) {
 	case "", "freeze":
 	case "sleep":
 		pl.onIdle = ""
+	case "never":
+		// For a workload that works without any request reaching it: a poller, a queue worker,
+		// an agent. Traffic is the only activity the daemon can see, so it would pause these.
+		pl.idle, pl.onIdle = "never", ""
 	default:
-		return bad("extensions[\"sbx.idle\"] %q must be \"freeze\" (the default: memory kept) "+
-			"or \"sleep\" (stopped to 0 B; background processes do not survive)", req.Extensions["sbx.idle"])
+		return bad("extensions[\"sbx.idle\"] %q must be \"freeze\" (the default: memory kept), "+
+			"\"sleep\" (stopped to 0 B; background processes do not survive) or \"never\" (never idled)", req.Extensions["sbx.idle"])
+	}
+
+	switch req.Extensions["sbx.hold"] {
+	case "":
+	case execdctl.HoldSignal:
+		if s.runsAgent() {
+			return bad("extensions[\"sbx.hold\"] is supported on docker and podman only")
+		}
+
+		pl.hold = true
+	default:
+		return bad("extensions[\"sbx.hold\"] %q must be %q or absent", req.Extensions["sbx.hold"], execdctl.HoldSignal)
+	}
+
+	if pl.labels, err = parseLabels(req.Extensions["sbx.labels"]); err != nil {
+		return bad("extensions[\"sbx.labels\"]: %v", err)
+	}
+
+	if _, ok := s.p.(interface{ ContainerLabels() }); !ok && len(pl.labels) > 0 {
+		return bad("extensions[\"sbx.labels\"] is supported on docker and podman only")
 	}
 
 	pl.iso, err = parseIsolation(req.Extensions["sbx.isolation"])
@@ -643,6 +673,12 @@ func (s *Server) provision(ctx context.Context, pl plan) {
 		}
 	}
 
+	delete(env, execdctl.EnvHold)
+
+	if pl.hold {
+		env[execdctl.EnvHold] = execdctl.HoldSignal
+	}
+
 	svc := spec.Service{
 		Image: pl.rec.Image,
 		Files: files,
@@ -666,6 +702,8 @@ func (s *Server) provision(ctx context.Context, pl plan) {
 		Memory:              pl.memory,
 		GPUs:                pl.gpus,
 		OnIdle:              pl.onIdle,
+		Idle:                pl.idle,
+		Labels:              pl.labels,
 		EgressPolicy:        pl.egressPolicy,
 		VolumeMounts:        pl.volumes,
 	}
@@ -1117,4 +1155,24 @@ func (s *Server) recheckHostMounts(svc spec.Service) error {
 	}
 
 	return nil
+}
+
+// parseLabels reads "key=value,key=value".
+func parseLabels(raw string) (map[string]string, error) {
+	if raw == "" {
+		return nil, nil
+	}
+
+	out := map[string]string{}
+
+	for _, pair := range strings.Split(raw, ",") {
+		k, v, ok := strings.Cut(pair, "=")
+		if _, dup := out[k]; !ok || dup {
+			return nil, fmt.Errorf("%q is not a list of key=value with each key once", raw)
+		}
+
+		out[k] = v
+	}
+
+	return out, spec.ValidateLabels(out)
 }

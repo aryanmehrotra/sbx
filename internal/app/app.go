@@ -987,6 +987,9 @@ func dispatch(cmd string, args []string) error {
 	case "mcp":
 		return runMCP(args)
 
+	case "supervise":
+		return runSupervise(args)
+
 	case "history":
 		// No provider and no daemon: this reads a file. Asking what happened to a sandbox
 		// has to work when docker is down, which is one of the times people ask.
@@ -1268,6 +1271,7 @@ While you work
   sbx sleep  <sandbox>                          park it now: stop every service, drop to 0 B
   sbx egress <sandbox> [--allow H] [--deny H]   read or change its network policy while it runs
   sbx mcp    [--url URL] [--key KEY]           an MCP server on stdio: OpenSandbox tools for agents
+  sbx supervise <spec.json> [--env-file FILE]  run one program in one sandbox, for systemd or cron
 
 Data
   sbx snapshot <sandbox> <name>                 save every service's filesystem

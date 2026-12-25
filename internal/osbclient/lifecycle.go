@@ -2,6 +2,7 @@ package osbclient
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -96,7 +97,9 @@ type CreateRequest struct {
 	Metadata       map[string]string `json:"metadata,omitempty"`
 	Entrypoint     []string          `json:"entrypoint,omitempty"`
 	NetworkPolicy  *NetworkPolicy    `json:"networkPolicy,omitempty"`
-	Extensions     map[string]string `json:"extensions,omitempty"`
+	// CredentialProxy is {"enabled":true} to give the sandbox a credential vault.
+	CredentialProxy json.RawMessage   `json:"credentialProxy,omitempty"`
+	Extensions      map[string]string `json:"extensions,omitempty"`
 }
 
 // Pagination is the page envelope of a list answer.

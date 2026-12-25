@@ -376,7 +376,8 @@ sandbox named by its id (`osb-` + 12 hex) with one service, woken and idled like
            │ pause ──▶ Freeze + hold          <cmd> is the caller's entrypoint
            │ resume ─▶ Thaw, hold released
            └──▶ daemon: idle = freeze (docker pause, thawed by the next byte);
-                        extensions["sbx.idle"]="sleep" stops it to 0 B instead
+                        extensions["sbx.idle"]="sleep" stops it to 0 B instead,
+                        "never" leaves it running (work with no inbound traffic)
                  pool:  members wait running and pinned, re-keyed on claim
 ```
 

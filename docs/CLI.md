@@ -75,6 +75,7 @@ names are the command, and its own flags stay its own.
 
 | command | purpose | flags |
 |---|---|---|
+| `sbx supervise <spec.json>` | Run one program in one sandbox from start to exit, for systemd or cron to own; exits with its status. Verifies gVisor and the host firewall before the program starts, then loads the credential vault. Needs `sbx serve --osb-addr` and docker on this machine. [Guide](GUIDES.md#supervise-one-program). | `--env-file`, `--state-file`, `--rm`, `--url`, `--key` |
 | `sbx history [sandbox]` | Commands that changed something, and every wake and sleep. Reads a file. | `--limit N` (default 50, 0 = all), `--commands`, `--events`, `--json` |
 | `sbx templates` | The built-in specs and when their images were pinned. | none |
 | `sbx validate [sandbox.json]` | Check a spec, create nothing. | `--spec`, `--template` |
@@ -199,6 +200,7 @@ because its in-VM agent cannot signal end of input: copy the file in with `sbx c
 | `OPEN_SANDBOX_DOMAIN`, `OPEN_SANDBOX_API_KEY` | none | Upstream names; `sbx mcp` reads them after the `SBX_OSB_*` ones |
 | `SBX_OSB_TRACE` | unset | Any value: log the time of each create phase |
 | `SBX_EXECD_BINARY` | this binary, then a build, then the release image | Path to a Linux `sbx` to run inside sandboxes as the exec agent |
+| `SBX_EXECD_HOLD` | unset | Set by sbx inside a sandbox, not by you. `signal`: the exec agent waits for SIGUSR2 before it starts the entrypoint, while the host checks the sandbox |
 | `SBX_SOURCE_DIR` | searched upward from the working directory | sbx checkout used to cross-compile that agent (development) |
 
 ### Firecracker microVMs

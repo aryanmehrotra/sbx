@@ -177,6 +177,22 @@ func TestCreateIsPendingThenRunning(t *testing.T) {
 	}
 }
 
+func TestCreateCanAskNeverToBeIdled(t *testing.T) {
+	h := newHarness(t)
+
+	body := minimalCreate()
+	body["extensions"] = map[string]string{"sbx.idle": "never"}
+	id := h.create(body).ID
+
+	if svc := h.p.service(id); !svc.IdleNever() {
+		t.Fatalf("idle %q: a sandbox that asked for \"never\" would still be paused by the daemon", svc.Idle)
+	}
+
+	if svc := h.p.service(h.create(minimalCreate()).ID); svc.Idle != "" {
+		t.Fatalf("idle %q on a create that did not ask", svc.Idle)
+	}
+}
+
 // The endpoint handed out must work, so Running is decided by execd answering through it -
 // and a container whose entrypoint dies is Failed with what it printed, not a timeout later.
 func TestCreateFailsWithTheContainersOutputWhenItExits(t *testing.T) {
@@ -884,5 +900,28 @@ func TestAWarmPoolMemberNeverServesACreateThatAskedForATier(t *testing.T) {
 
 	if !strings.Contains(why, "sbx.isolation") {
 		t.Errorf("pool blocker %q does not name the extension", why)
+	}
+}
+
+func TestCreateCarriesCallerLabelsAndRefusesReservedOnes(t *testing.T) {
+	h := newHarness(t)
+
+	body := minimalCreate()
+	body["extensions"] = map[string]string{"sbx.labels": "com.example.service=api,env=prod"}
+	svc := h.p.service(h.create(body).ID)
+
+	if svc.Labels["com.example.service"] != "api" || svc.Labels["env"] != "prod" {
+		t.Fatalf("labels %v", svc.Labels)
+	}
+
+	for _, bad := range []string{
+		"sbx.sandbox=other", "SBX.service=x", "sbx-sandbox=x", "com.docker.compose.project=x",
+		"a", "a=1,a=2", "a=b c", "=x", "a=$(id)",
+	} {
+		body["extensions"] = map[string]string{"sbx.labels": bad}
+
+		if status := h.do(http.MethodPost, "/v1/sandboxes", body, nil).StatusCode; status != http.StatusBadRequest {
+			t.Fatalf("sbx.labels %q: status %d, want 400", bad, status)
+		}
 	}
 }

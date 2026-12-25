@@ -124,6 +124,45 @@ filtering proxy and count as activity. Other protocols do not, so give those a l
 Tighten a running sandbox with `sbx egress agent-1 --deny '*.pastebin.com'`. Rules are in
 [SPEC.md](SPEC.md#egress-the-network-a-service-may-reach).
 
+## Supervise one program
+
+`sbx supervise` runs one program in one sandbox from start to exit. A systemd unit or a cron line
+owns it: restart, schedule and overlap stay with them.
+
+```json
+{
+  "name": "nightly-report",
+  "create": {
+    "image": {"uri": "registry.example.com/report:1.4"},
+    "resourceLimits": {"cpu": "1", "memory": "1Gi"},
+    "networkPolicy": {"defaultAction": "deny", "egress": [{"action": "allow", "target": "api.example.com"}]},
+    "credentialProxy": {"enabled": true},
+    "extensions": {"sbx.isolation": "gvisor", "sbx.idle": "never"}
+  },
+  "vault": {
+    "credentials": [{"name": "token", "fromEnv": "API_TOKEN"}],
+    "bindings": [{"name": "api", "match": {"schemes": ["https"], "hosts": ["api.example.com"]},
+                  "auth": {"type": "bearer", "credential": "token"}}]
+  },
+  "timeoutSeconds": 3600
+}
+```
+
+```sh
+sbx supervise report.json --env-file /run/report.env
+```
+
+- The spec holds no secret. The env file holds `API_TOKEN=...`, one variable per line, taken as is.
+- `secretEnv` names variables the program can read. Vault entries it never sees.
+- `sbx.isolation` is required: `gvisor`, or `container` to share the host kernel on purpose.
+- The program starts only after its runtime and the host firewall are verified. Until then the
+  container runs only sbx's own `execd`, so no file in the image can start it early.
+- The firewall is checked again while it runs. A run that loses its rules ends with an error.
+- The exit status is the program's; 124 is a run past `timeoutSeconds`.
+- A daemon restart loses the vault. The run then ends with an error, for the unit to start again.
+- It needs `sbx serve --osb-addr`, docker and permission to read `iptables`. With a `vault`, the
+  image also needs `/bin/sh`.
+
 ## AI agents
 
 A coding agent (Claude Code, Cursor, Codex) can create its own sandboxes. Paste the block below
@@ -241,8 +280,21 @@ finally:
     sandbox.destroy()                                # removes the sandbox, closes the client
 ```
 
+The daemon sees only traffic through it, so it pauses a sandbox that works on its own: a poller, a
+queue worker, an agent calling out. Create such a sandbox with `extensions: {"sbx.idle": "never"}`.
+It then keeps its memory and CPU until it is deleted.
+
+A sandbox's container can carry your own labels, for a log collector or a cost report to read:
+`extensions: {"sbx.labels": "com.example.service=api,env=prod"}`. At most 10, docker and podman
+only, and the `sbx`, `com.docker.`, `io.containerd.`, `io.podman.`,
+`io.containers.`, `podman_`, `traefik.`, `com.datadoghq.` and `org.opencontainers.` names are refused.
+
+`extensions: {"sbx.hold": "signal"}` starts the container with its entrypoint held until
+`docker kill -s USR2 <container>`, for a host that checks a sandbox before anything in it runs.
+Docker and podman only, and never from the warm pool.
+
 Warm pools: `sbx serve --osb-pool IMAGE[=N]` keeps N sandboxes (default 8) ready, so a matching
-create returns in milliseconds ([BENCHMARKS.md](BENCHMARKS.md#sbx-by-itself)). A create hits only if image, entrypoint, `resourceLimits`, ports, platform and `sbx.idle` match.
+create returns in milliseconds ([BENCHMARKS.md](BENCHMARKS.md#sbx-by-itself)). A create hits only if image, entrypoint, `resourceLimits`, ports, platform, `sbx.idle` and `sbx.labels` match.
 The pool uses the SDK defaults (entrypoint `["tail", "-f", "/dev/null"]`, `cpu: "1"`,
 `memory: "2Gi"`), so a plain `create(image)` hits. Each miss is logged with the field that
 differed. The pool is refused with `--provider firecracker` on a Mac or Windows. Other flags:

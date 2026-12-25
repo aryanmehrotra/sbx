@@ -90,6 +90,9 @@ func run(args []string, stderr io.Writer) int {
 	secret := os.Getenv(execdctl.EnvControlSecret)
 	_ = os.Unsetenv(execdctl.EnvControlSecret)
 
+	hold := os.Getenv(execdctl.EnvHold) == execdctl.HoldSignal
+	_ = os.Unsetenv(execdctl.EnvHold)
+
 	child := fs.Args()
 
 	// Reap when orphans will come to us: as PID 1 always, and on Linux whenever there is an
@@ -137,6 +140,12 @@ func run(args []string, stderr io.Writer) int {
 
 	if len(child) == 0 {
 		return serveOnly(hs, served, sigs, logger)
+	}
+
+	if hold {
+		if code, released := awaitRelease(hs, served, sigs, logger); !released {
+			return code
+		}
 	}
 
 	cmd := exec.Command(child[0], child[1:]...)
@@ -195,6 +204,27 @@ func serveOnly(hs *http.Server, served chan error, sigs chan os.Signal, logger *
 			if sig == syscall.SIGTERM || sig == syscall.SIGINT || sig == syscall.SIGQUIT {
 				shutdown(hs, 5*time.Second)
 				return 0
+			}
+		}
+	}
+}
+
+// awaitRelease blocks until the host sends SIGUSR2. A stop ends execd with the status a shell
+// reports for that signal, the entrypoint never started.
+func awaitRelease(hs *http.Server, served chan error, sigs chan os.Signal, logger *log.Logger) (int, bool) {
+	for {
+		select {
+		case err := <-served:
+			logger.Printf("serve: %v", err)
+			return 1, false
+		case sig := <-sigs:
+			switch sig {
+			case syscall.SIGUSR2:
+				return 0, true
+			case syscall.SIGTERM, syscall.SIGINT, syscall.SIGQUIT:
+				shutdown(hs, 0)
+				s, _ := sig.(syscall.Signal)
+				return 128 + int(s), false
 			}
 		}
 	}

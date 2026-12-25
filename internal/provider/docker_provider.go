@@ -18,17 +18,20 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/aryanmehrotra/sbx/internal/egress"
+	"github.com/aryanmehrotra/sbx/internal/execdctl"
 	"github.com/aryanmehrotra/sbx/internal/spec"
 	"time"
 )
@@ -494,6 +497,17 @@ func (d *dockerProvider) Create(_ context.Context, sandbox string, slot, _ int, 
 		"--label", labelIsolation + "=" + string(cmp.Or(iso, IsolationContainer)),
 	}
 
+	// Docker copies an image's labels onto its containers, so a label sbx sets only sometimes
+	// would otherwise be the image's to write: sbx.egress.stat alone turns the host guard off.
+	// Set empty here, and overwritten below where it applies (the last --label wins).
+	for _, k := range optionalLabels {
+		args = append(args, "--label", k+"=")
+	}
+
+	for _, k := range slices.Sorted(maps.Keys(svc.Labels)) {
+		args = append(args, "--label", k+"="+svc.Labels[k])
+	}
+
 	// A non-default runtime is how the isolation tier is actually applied. Locally this is
 	// empty and the container shares the host kernel, which is the right trade for one
 	// user; on shared infrastructure runsc or kata-runtime goes here instead.
@@ -604,11 +618,23 @@ func (d *dockerProvider) Create(_ context.Context, sandbox string, slot, _ int, 
 		args = append(args, "-p", fmt.Sprintf("127.0.0.1:%s:%d", backing[i], svc.Ports[i]))
 	}
 
-	args = append(args, healthArgs(svc, svc.HealthStartInterval != "" && d.hasStartInterval())...)
-
-	for _, k := range SortedKeys(svc.Env) {
-		args = append(args, "-e", k+"="+svc.Env[k])
+	// A held container runs nothing from its image until it is released, and the image's own
+	// HEALTHCHECK is the image's code.
+	if svc.Env[execdctl.EnvHold] == execdctl.HoldSignal {
+		// And the image's stop signal could be the one that releases it.
+		args = append(args, "--no-healthcheck", "--stop-signal", "SIGTERM")
+	} else {
+		args = append(args, healthArgs(svc, svc.HealthStartInterval != "" && d.hasStartInterval())...)
 	}
+
+	env, envDone, err := envArgs(svc.Env)
+	if err != nil {
+		return fmt.Errorf("service %q: %w", service, err)
+	}
+
+	defer envDone()
+
+	args = append(args, env...)
 
 	if svc.Volume != "" {
 		args = append(args, "-v", volumeName(sandbox, service)+":"+svc.Volume)
@@ -1955,3 +1981,12 @@ var ErrEmptyVolume = errors.New("the source volume is empty or does not exist")
 func (d *dockerProvider) Where() string { return d.endpoint.String() }
 
 var _ Locator = (*dockerProvider)(nil)
+
+// ContainerLabels marks a provider that puts a service's own labels on its container.
+func (d *dockerProvider) ContainerLabels() {}
+
+// optionalLabels are the labels sbx reads and does not set on every container.
+var optionalLabels = []string{
+	labelEgressAllow, labelEgressDenyGateway, labelEgressGateway, labelEgressStat, labelEgressPolicy,
+	labelEgressPorts, labelEgressToken, labelIdle, labelDependsOn, labelOnIdle, labelOSB, labelHostBinds,
+}
