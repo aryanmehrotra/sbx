@@ -65,6 +65,7 @@ Every provider takes the same `sandbox.json`. What has actually been run where, 
 | docker `--isolation gvisor` | **verified in CI** (`isolation` job) |
 | docker `--isolation kata` | **run by hand** on a nested VM host at v0.16.0: the container gets no network, and `sbx create`, `ready` and `wake` now refuse it saying so. `sbx doctor` checks registration only |
 | a tier through the API (`extensions["sbx.isolation"]`) | **unit-tested**: the tier reaches the provider, and a host whose daemon has no such runtime refuses the create. The `isolation` job drives the command line, so this route to a tier is **not yet run end to end** |
+| `sbx.hardening: agent-v1` | **unit-tested** through the API and supervisor. The `isolation` job runs two Docker gVisor containers with read-only roots and separate writable scratch. |
 | kubernetes | **unit-tested**; **run by hand** on minikube (benchmarks); not in CI |
 | kubernetes `--isolation firecracker` (kata-fc) | **unit-tested**; **not yet run end to end** on a cluster |
 | firecracker · Linux with `/dev/kvm` | **verified in CI** (`microvm` job, nested KVM, jailer on) |

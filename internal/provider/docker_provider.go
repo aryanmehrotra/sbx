@@ -55,6 +55,9 @@ func PortRanges() (publicLo, publicHi, backingLo, backingHi int) {
 	return publicBase, publicBase + maxSlots*blockSize, backingBase, backingBase + maxSlots*blockSize
 }
 
+// AgentScratch is also read back from Docker before the supervisor releases the program.
+const AgentScratch = "rw,exec,nosuid,nodev,mode=1777,size=1g"
+
 type dockerProvider struct {
 	api      *dockerClient // hot path: start, stop, health
 	endpoint dockerEndpoint
@@ -513,6 +516,11 @@ func (d *dockerProvider) Create(_ context.Context, sandbox string, slot, _ int, 
 	// user; on shared infrastructure runsc or kata-runtime goes here instead.
 	if rt := dockerRuntime(iso); rt != "" {
 		args = append(args, "--runtime", rt)
+	}
+
+	if svc.AgentHardening {
+		args = append(args, "--security-opt", "no-new-privileges=true", "--pids-limit", "256",
+			"--read-only", "--tmpfs", "/tmp:"+AgentScratch)
 	}
 
 	// Passed verbatim: "all", "1", "device=0". Docker refuses an unknown value itself,

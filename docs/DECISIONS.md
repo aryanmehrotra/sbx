@@ -390,6 +390,15 @@ creating in somebody's cluster uninvited.
 
 ## Scope, isolation and trust
 
+### A supervisor checks the agent profile before release
+
+OpenSandbox servers may ignore unknown extensions. A top-level `hardening` field makes
+older supervisors reject the spec. The supervisor sends the profile to the server, then
+checks Docker before releasing the program or binding vault credentials. A named profile
+keeps Docker flags under provider control. The read-only root protects the image filesystem.
+It does not prevent writes to volumes declared by an image. The PID limit applies to the
+container cgroup. Guest process accounting under a user-space kernel can differ.
+
 ### sbx is a tool people run, not a service anyone offers
 
 The obvious next step from a control plane is multi-tenancy: authentication, per-user isolation,

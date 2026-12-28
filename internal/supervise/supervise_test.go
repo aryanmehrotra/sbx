@@ -44,6 +44,9 @@ func TestSpecRefusesWhatItDoesNotUnderstand(t *testing.T) {
 		"name with a slash":    {`"job-1"`, `"../job"`},
 		"image with no uri":    {`{"uri": "img:1"}`, `{}`},
 		"no isolation tier":    {`"sbx.isolation": "gvisor"`, ``},
+		"unknown profile":      {`"create":`, `"hardening":"future","create":`},
+		"wrong tier":           {`"gvisor"`, `"container", "sbx.hardening":"agent-v1"`},
+		"empty extension":      {`"gvisor"`, `"gvisor","sbx.hardening":""`},
 	} {
 		if _, err := LoadSpec(strings.NewReader(strings.Replace(specJSON, edit[0], edit[1], 1))); err == nil {
 			t.Errorf("%s: accepted", name)
@@ -168,6 +171,7 @@ type fakeHost struct {
 
 	mu       sync.Mutex
 	runtime  string
+	controls string
 	noGuard  bool
 	notHeld  bool
 	imageEnv string
@@ -192,6 +196,8 @@ func (h *fakeHost) Command(ctx context.Context, name string, args ...string) (st
 		return `["/entry"]|||["serve"]`, nil
 	case strings.HasPrefix(line, "docker ps"):
 		return "ctr1", nil
+	case strings.HasPrefix(line, "docker inspect") && strings.Contains(line, "json .HostConfig"):
+		return h.controls, nil
 	case strings.HasPrefix(line, "docker inspect") && strings.Contains(line, ".Config.Env"):
 		if h.notHeld {
 			return `["PATH=/bin"]`, nil
@@ -371,5 +377,45 @@ func TestARunThatLosesItsHostGuardEnds(t *testing.T) {
 
 	if !slices.Contains(host.ran, "docker rm -f ctr1") {
 		t.Errorf("the container was left to the API: %q", host.ran)
+	}
+}
+
+func TestMissingAgentControlsBlockVaultAndRelease(t *testing.T) {
+	api, host := &fakeAPI{}, &fakeHost{runtime: "runsc", exit: "0"}
+	_, err := run(t, api, host, func(s *Spec) { s.Create.Extensions["sbx.hardening"] = "agent-v1" })
+	if err == nil || host.started() || api.exists || api.has("POST /sandboxes/sb1/egress/credential-vault") {
+		t.Fatalf("expected cleanup before vault or release, error %v calls %v", err, api.calls)
+	}
+}
+
+func TestAgentControlsBeforeRelease(t *testing.T) {
+	const ok = `{"Privileged":false,"ReadonlyRootfs":true,"PidsLimit":256,"NanoCpus":1000000000,"Memory":536870912,"SecurityOpt":["no-new-privileges=true"],"Tmpfs":{"/tmp":"rw,exec,nosuid,nodev,mode=1777,size=1g"}}`
+	for name, edit := range map[string][2]string{
+		"success":            {},
+		"privileged":         {"false", "true"},
+		"missing privileged": {"Privileged", "Unknown"},
+		"writable":           {"true", "false"},
+		"unlimited":          {"256", "-1"},
+		"too many":           {"256", "257"},
+		"privilege gains":    {"privileges=true", "privileges=false"},
+		"no scratch":         {"/tmp", "/other"},
+		"no CPU":             {"1000000000", "0"},
+		"no memory":          {"536870912", "0"},
+		"wrong memory":       {"536870912", "1073741824"},
+		"wrong CPU":          {"1000000000", "2000000000"},
+		"wrong scratch":      {"size=1g", "size=2g"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			api, host := &fakeAPI{}, &fakeHost{runtime: "runsc", exit: "0", controls: strings.Replace(ok, edit[0], edit[1], 1)}
+			_, err := run(t, api, host, func(s *Spec) {
+				s.Hardening = "agent-v1"
+				s.Create.ResourceLimits = map[string]string{"cpu": "1", "memory": "512Mi"}
+			})
+			want := name == "success"
+			if (err == nil) != want || host.started() != want || api.has("POST /sandboxes/sb1/egress/credential-vault") != want ||
+				api.exists || api.created.Extensions["sbx.hardening"] != "agent-v1" {
+				t.Fatalf("unexpected launch or cleanup: %v, calls %v", err, api.calls)
+			}
+		})
 	}
 }

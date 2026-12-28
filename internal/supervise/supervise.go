@@ -24,6 +24,8 @@ import (
 type Spec struct {
 	// Name identifies the run. A new run deletes any sandbox left under the same name.
 	Name string `json:"name"`
+	// Hardening is top-level so an older supervisor refuses a requirement it cannot verify.
+	Hardening string `json:"hardening,omitempty"`
 	// Create is the body of POST /v1/sandboxes. Its entrypoint, when absent, is the image's.
 	Create osbclient.CreateRequest `json:"create"`
 	// Args, when set, replaces the image's CMD and keeps its ENTRYPOINT.
@@ -69,6 +71,10 @@ func LoadSpec(r io.Reader) (Spec, error) {
 }
 
 func (s Spec) validate() error {
+	if _, err := s.hardening(); err != nil {
+		return err
+	}
+
 	if !nameRe.MatchString(s.Name) {
 		return fmt.Errorf("spec name %q: letters, digits, '.', '_' or '-', at most 63", s.Name)
 	}
@@ -173,4 +179,21 @@ func pause(ctx context.Context, d time.Duration) error {
 	case <-time.After(d):
 		return nil
 	}
+}
+
+func (s Spec) hardening() (string, error) {
+	profile := s.Hardening
+	if ext, ok := s.Create.Extensions["sbx.hardening"]; ok {
+		if ext == "" || (profile != "" && ext != profile) {
+			return "", errors.New("empty or conflicting sbx.hardening")
+		}
+
+		profile = ext
+	}
+
+	if profile != "" && (profile != "agent-v1" || s.Create.Extensions["sbx.isolation"] != "gvisor") {
+		return "", errors.New("hardening requires agent-v1 with gvisor")
+	}
+
+	return profile, nil
 }

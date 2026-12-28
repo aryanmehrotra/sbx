@@ -134,6 +134,25 @@ func parseMemory(s string) (uint64, error) {
 	return uint64(b), nil
 }
 
+// MatchesResourceLimits compares Docker's readback with the quantities accepted at create.
+func MatchesResourceLimits(limits map[string]string, nanoCPUs, memory int64) bool {
+	if cpu, ok := limits["cpu"]; ok {
+		want, err := parseCPU(cpu)
+		if err != nil || nanoCPUs <= 0 || math.Round(want*1e9) != float64(nanoCPUs) {
+			return false
+		}
+	}
+
+	if mem, ok := limits["memory"]; ok {
+		want, err := parseMemory(mem)
+		if err != nil || memory <= 0 || want != uint64(memory) {
+			return false
+		}
+	}
+
+	return true
+}
+
 // parseIsolation reads extensions["sbx.isolation"]: how strongly this sandbox is separated from
 // the host and its neighbours. Absent is a container, which is what every sandbox created through
 // this API has always been.

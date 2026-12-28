@@ -132,6 +132,7 @@ owns it: restart, schedule and overlap stay with them.
 ```json
 {
   "name": "nightly-report",
+  "hardening": "agent-v1",
   "create": {
     "image": {"uri": "registry.example.com/report:1.4"},
     "resourceLimits": {"cpu": "1", "memory": "1Gi"},
@@ -155,6 +156,11 @@ sbx supervise report.json --env-file /run/report.env
 - The spec holds no secret. The env file holds `API_TOKEN=...`, one variable per line, taken as is.
 - `secretEnv` names variables the program can read. Vault entries it never sees.
 - `sbx.isolation` is required: `gvisor`, or `container` to share the host kernel on purpose.
+- Optional `hardening: "agent-v1"` requires Docker with gVisor. The root filesystem is read-only.
+  Put writes in `/tmp`, a private 1 GiB tmpfs that consumes memory and disappears on stop.
+  Choose an image without writable volumes. Docker applies `no-new-privileges` and a PID limit
+  of 256. The supervisor checks Docker before loading the vault or releasing the program.
+  Upgrade both the supervisor and server first. Omit the field for the usual writable root.
 - The program starts only after its runtime and the host firewall are verified. Until then the
   container runs only sbx's own `execd`, so no file in the image can start it early.
 - The firewall is checked again while it runs. A run that loses its rules ends with an error.
@@ -317,8 +323,11 @@ sbx create untrusted --spec sandbox.json --provider firecracker
 - What is tested where: [platform status](ARCHITECTURE.md#platform-status).
 - Lighter options: `--isolation gvisor` (a user-space kernel) or `--isolation kata` (a lightweight
   VM per container). Each is refused with a reason when its runtime is missing.
-- Through the API, `extensions: {"sbx.isolation": "gvisor"}` on a create asks for the same tiers,
-  and a create that names none is a container. Such a create is never served from a warm pool.
+- Through the API, `extensions: {"sbx.isolation": "gvisor"}` on a create requests gVisor
+  and bypasses the warm pool. Omitting the tier selects a container.
+- For the agent profile also set `"sbx.hardening": "agent-v1"` in `extensions` and omit volumes
+  and GPUs. Older servers can ignore unknown extensions. Use the top-level `hardening` field
+  with [supervise](#supervise-one-program) when the program must wait for verification.
 
 ## Kubernetes
 
