@@ -24,6 +24,8 @@ At release time, Breaking and Changed become the note's "Before you upgrade", Ad
 
 ## Added
 
+- `sbx supervise` can require a read-only root, no privilege gains and a Docker PID limit with `hardening: "agent-v1"`.
+
 ## Changed
 
 ## Fixed

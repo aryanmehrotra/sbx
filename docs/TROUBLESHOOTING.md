@@ -371,6 +371,15 @@ a check mark. `docker inspect --format '{{.Config.Image}}' sbx-<sandbox>-<servic
 tag. Run `sbx rm` then `sbx create`, which loses the volume's data. Fixed after v0.15.1: create
 prints `<service> recreated (image changed)` and keeps the volume.
 
+### `sbx supervise` refuses `agent-v1` or reports missing controls
+
+**Cause:** The supervisor or server predates the profile, the provider or tier is
+incompatible, or Docker did not report the required controls.
+
+**Fix:** Upgrade both binaries and restart the server. Use Docker with `gvisor`, omit
+volumes and GPUs, and check that Docker supports PID and resource limits. If the program
+starts but cannot write to its home directory, set `HOME` to `/tmp` in `create.env`.
+
 ### `sbx add` put a service on runc in a gVisor or Kata sandbox
 
 Up to v0.15.1, `sbx add` used `--isolation`'s default, `container`, whatever the sandbox was

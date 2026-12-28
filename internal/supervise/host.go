@@ -16,6 +16,7 @@ import (
 
 	"github.com/aryanmehrotra/sbx/internal/execdctl"
 	"github.com/aryanmehrotra/sbx/internal/fc"
+	"github.com/aryanmehrotra/sbx/internal/osb"
 	"github.com/aryanmehrotra/sbx/internal/provider"
 )
 
@@ -266,4 +267,33 @@ func (r *Runner) exitCode(ctx context.Context, ctr string) (int, error) {
 	}
 
 	return strconv.Atoi(out)
+}
+
+// verifyAgent checks Docker itself before handing over a vault or releasing PID 1.
+// An older server can accept an extension without applying it.
+func (r *Runner) verifyAgent(ctx context.Context, ctr string, limits map[string]string) error {
+	var c struct {
+		Privileged     *bool
+		ReadonlyRootfs bool
+		PidsLimit      int64
+		NanoCpus       int64
+		Memory         int64
+		SecurityOpt    []string
+		Tmpfs          map[string]string
+	}
+
+	out, err := r.Host.Command(ctx, "docker", "inspect", "-f", "{{json .HostConfig}}", ctr)
+	if err != nil || json.Unmarshal([]byte(out), &c) != nil {
+		return errors.New("cannot verify agent-v1 in docker inspect")
+	}
+
+	nnp := slices.Contains(c.SecurityOpt, "no-new-privileges") ||
+		slices.Contains(c.SecurityOpt, "no-new-privileges=true")
+	if !nnp || c.Privileged == nil || *c.Privileged || !c.ReadonlyRootfs ||
+		c.PidsLimit <= 0 || c.PidsLimit > 256 || c.Tmpfs["/tmp"] != provider.AgentScratch ||
+		!osb.MatchesResourceLimits(limits, c.NanoCpus, c.Memory) {
+		return errors.New("docker did not apply the agent-v1 controls or requested resource limits")
+	}
+
+	return nil
 }

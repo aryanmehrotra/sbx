@@ -68,7 +68,8 @@ type plan struct {
 	// nothing asked. Held here rather than read from the request again at the create, because
 	// the create happens in the background after the call has answered 202, and the request is
 	// the one thing that is not refusable by then.
-	iso provider.Isolation
+	iso            provider.Isolation
+	agentHardening bool
 }
 
 // create validates synchronously and provisions in the background: 202 with Pending, then
@@ -496,6 +497,18 @@ func (s *Server) validate(req createRequest) (plan, int, string, string) {
 		return bad("%v", err)
 	}
 
+	if profile, ok := req.Extensions["sbx.hardening"]; ok {
+		if profile != "agent-v1" || pl.iso != provider.IsolationGVisor || s.p.Name() != "docker" {
+			return bad("sbx.hardening requires agent-v1 on docker with gvisor")
+		}
+
+		if len(req.Volumes) != 0 || pl.gpus != "" {
+			return bad("agent-v1 does not accept volumes or GPUs")
+		}
+
+		pl.agentHardening = true
+	}
+
 	// Asked before anything is created, and only of a caller who asked for a tier: whether this
 	// machine can run a sandbox at one is a property of the host, and finding out at `docker run`
 	// would leave a sandbox the caller was told was coming. A create that names no tier is not
@@ -699,6 +712,7 @@ func (s *Server) provision(ctx context.Context, pl plan) {
 		HealthInterval:      "60s",
 		HealthStartInterval: "1s",
 		CPU:                 pl.cpu,
+		AgentHardening:      pl.agentHardening,
 		Memory:              pl.memory,
 		GPUs:                pl.gpus,
 		OnIdle:              pl.onIdle,

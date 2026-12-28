@@ -341,6 +341,8 @@ type Service struct {
 	// daemon that created it. Never read from a spec file: it is what lets a daemon that does not
 	// serve the API leave API sandboxes alone, so a spec must not be able to claim or shed it.
 	OSBOwner string `json:"-"`
+	// AgentHardening requests the Docker gVisor agent profile on an OSB create.
+	AgentHardening bool `json:"-"`
 }
 
 func (s Service) validate(name string) error {

@@ -75,6 +75,16 @@ func (r *Runner) guardTries() int {
 // Run creates the sandbox, waits for the program to end and deletes the sandbox. It returns the
 // program's status. An error means the run could not be carried out or was lost.
 func (r *Runner) Run(ctx context.Context, spec Spec, env map[string]string) (status int, err error) {
+	profile, err := spec.hardening()
+	if err != nil {
+		return 0, err
+	}
+
+	if profile != "" {
+		spec.Create.Extensions = maps.Clone(spec.Create.Extensions)
+		spec.Create.Extensions["sbx.hardening"] = profile
+	}
+
 	if err := r.Remove(ctx, spec.Name); err != nil {
 		return 0, fmt.Errorf("removing what an earlier run left: %w", err)
 	}
@@ -184,6 +194,12 @@ func (r *Runner) supervise(ctx context.Context, spec Spec, env map[string]string
 
 	if err := r.verifyRuntime(ctx, ctr, spec.Create.Extensions["sbx.isolation"]); err != nil {
 		return 0, err
+	}
+
+	if spec.Create.Extensions["sbx.hardening"] != "" {
+		if err := r.verifyAgent(ctx, ctr, spec.Create.ResourceLimits); err != nil {
+			return 0, err
+		}
 	}
 
 	if err := r.verifyHeld(ctx, ctr); err != nil {

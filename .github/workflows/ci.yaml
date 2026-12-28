@@ -460,6 +460,9 @@ jobs:
           sudo systemctl restart docker
           docker info --format '{{json .Runtimes}}'
 
+      - name: verify two simultaneous read-only agents and their private scratch
+        run: go test -tags=gvisor -count=1 -timeout 3m -run '^TestConcurrentAgentContainers$' ./internal/provider
+
       - name: sbx reports the runtime as available
         # doctor exists so nobody learns this from a failed create. If it still says the
         # runtime is missing after an install, doctor is wrong and that is worth failing on.

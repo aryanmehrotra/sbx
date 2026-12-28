@@ -925,3 +925,46 @@ func TestCreateCarriesCallerLabelsAndRefusesReservedOnes(t *testing.T) {
 		}
 	}
 }
+
+func TestAgentHardeningRefusesDowngrade(t *testing.T) {
+	h := newHarness(t, func(h *harness, o *Options) { o.Provider = profileDocker{h.p} })
+	for _, p := range []struct{ tier, profile string }{{"gvisor", "typo"}, {"container", "agent-v1"}, {"kata", "agent-v1"}} {
+		b := minimalCreate()
+		b["extensions"] = map[string]string{"sbx.isolation": p.tier, "sbx.hardening": p.profile}
+		if got := h.do("POST", "/v1/sandboxes", b, nil).StatusCode; got != http.StatusBadRequest {
+			t.Errorf("%+v returned %d, want 400", p, got)
+		}
+	}
+}
+
+type profileDocker struct{ *fakeDocker }
+
+func (profileDocker) Name() string { return "docker" }
+
+func TestAgentProfileOptIn(t *testing.T) {
+	body := minimalCreate()
+	body["extensions"] = map[string]string{"sbx.isolation": "gvisor", "sbx.hardening": "agent-v1"}
+	if got := newHarness(t).do("POST", "/v1/sandboxes", body, nil).StatusCode; got != http.StatusBadRequest {
+		t.Fatalf("unsupported provider returned %d", got)
+	}
+
+	h := newHarness(t, func(h *harness, o *Options) { o.Provider = profileDocker{h.p} })
+	if !h.p.service(h.create(body).ID).AgentHardening || h.p.service(h.create(minimalCreate()).ID).AgentHardening {
+		t.Fatal("the profile must apply only to the sandbox requesting it")
+	}
+}
+
+func TestAgentProfileRefusesCallerDevicesAndVolumes(t *testing.T) {
+	h := newHarness(t, func(h *harness, o *Options) { o.Provider = profileDocker{h.p} })
+	for field, value := range map[string]any{
+		"volumes":        []any{map[string]any{"name": "d", "pvc": map[string]any{"claimName": "data"}, "mountPath": "/data"}},
+		"resourceLimits": map[string]string{"gpu": "all"},
+	} {
+		body := minimalCreate()
+		body["extensions"] = map[string]string{"sbx.isolation": "gvisor", "sbx.hardening": "agent-v1"}
+		body[field] = value
+		if got := h.do("POST", "/v1/sandboxes", body, nil).StatusCode; got != http.StatusBadRequest {
+			t.Errorf("%s returned %d, want 400", field, got)
+		}
+	}
+}

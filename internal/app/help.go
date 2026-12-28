@@ -314,7 +314,8 @@ var help = map[string]struct{ synopsis, about, example string }{
 		"sbx supervise <spec.json> [--env-file FILE] [--state-file FILE] [--rm] [--url URL] [--key KEY]",
 		"Run one program in one sandbox from start to exit, for systemd or cron to own, and exit\n" +
 			"with its status. The sandbox is verified before the program starts and deleted afterwards.\n" +
-			"Needs `sbx serve --osb-addr` and docker on the same machine.",
+			"Needs `sbx serve --osb-addr` and docker on the same machine. Set hardening to agent-v1\n" +
+			"to require the gVisor agent profile before loading the vault and starting the program.",
 		"sbx supervise agent.json --env-file /run/agent.env",
 	},
 	"history": {
